@@ -362,6 +362,7 @@ impl UdsSessionState {
     }
     /// Smart-owner session command (REQ-040.4/.6): the session classifies the answer, the register records it
     /// per target. A target-local failure isolates only that entry; shared uncertainty marks every entry.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn smart_command<E: ElmExchange>(
         &mut self,
         session: &mut ElmSession<E>,
@@ -386,6 +387,7 @@ impl UdsSessionState {
     }
 
     /// Smart-owner Knowledge DID read; reads never renew a session (REQ-040.2).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn smart_read<E: ElmExchange>(
         &mut self,
         session: &mut ElmSession<E>,
@@ -425,6 +427,7 @@ impl UdsSessionState {
         result
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn record_smart(
         &mut self,
         key: &(String, String),
