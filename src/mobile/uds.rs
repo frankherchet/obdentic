@@ -46,9 +46,9 @@ pub(crate) struct SessionEntry {
 impl SessionEntry {
     pub(crate) fn assumed_at(&self, now: Instant) -> &'static str {
         if self.assumed == "extended"
-            && self.maintained_at.is_some_and(|at| {
-                now.saturating_duration_since(at) > Duration::from_secs(4)
-            })
+            && self
+                .maintained_at
+                .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(4))
         {
             "unconfirmed"
         } else {
@@ -192,7 +192,13 @@ impl UdsSessionState {
         self.candidate_ids = candidate_ids;
         if self.current_entry_mut().is_none() {
             self.targets.push(SessionEntry {
-                target: self.target.as_ref().and_then(RequestTarget::address).unwrap().value().to_owned(),
+                target: self
+                    .target
+                    .as_ref()
+                    .and_then(RequestTarget::address)
+                    .unwrap()
+                    .value()
+                    .to_owned(),
                 responder: self.responder.as_ref().unwrap().as_str().to_owned(),
                 observed: "never",
                 observed_at: None,
@@ -582,7 +588,6 @@ impl UdsSessionState {
     }
 }
 
-
 /// An unequivocal attributed manual activation refusal. Pending or busy
 /// evidence never proves that the manual activation failed.
 fn expected_negative_session_response(
@@ -590,10 +595,15 @@ fn expected_negative_session_response(
     expected: &ResponderIdentity,
 ) -> Option<u8> {
     let mut final_rejection = None;
-    for response in observations.iter().flat_map(|observation| &observation.responses) {
-        if !response.responder.as_deref().is_some_and(|responder| {
-            responder.eq_ignore_ascii_case(expected.as_str())
-        }) {
+    for response in observations
+        .iter()
+        .flat_map(|observation| &observation.responses)
+    {
+        if !response
+            .responder
+            .as_deref()
+            .is_some_and(|responder| responder.eq_ignore_ascii_case(expected.as_str()))
+        {
             return None;
         }
         match response.payload.as_slice() {

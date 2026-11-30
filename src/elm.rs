@@ -2,7 +2,11 @@ use crate::{
     topology::{AddressingContext, Protocol, RequestTarget},
     ReadRequest,
 };
-use std::{fmt, future::Future, time::{Duration, Instant}};
+use std::{
+    fmt,
+    future::Future,
+    time::{Duration, Instant},
+};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MODE03_COMMAND: &str = "03\r";
@@ -1073,7 +1077,8 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
     ) -> Result<ReadEvidence, SessionCommandError> {
-        self.uds_session_command_for(command, target, expected, UdsSessionOwner::Manual).await
+        self.uds_session_command_for(command, target, expected, UdsSessionOwner::Manual)
+            .await
     }
 
     pub(crate) async fn uds_session_command_for(
@@ -1094,12 +1099,13 @@ where
         let key = target_key(target, expected);
         if owner == UdsSessionOwner::Smart {
             let now = Instant::now();
-            self.unanswered.retain(|(_, _, at)| {
-                now.saturating_duration_since(*at) < Duration::from_secs(2)
-            });
-            if self.unanswered.iter().any(|(target, previous, _)| {
-                target == &key && *previous == command
-            }) {
+            self.unanswered
+                .retain(|(_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
+            if self
+                .unanswered
+                .iter()
+                .any(|(target, previous, _)| target == &key && *previous == command)
+            {
                 return Err(SessionCommandError {
                     error: "request is inside the late-response window".into(),
                     observations: Vec::new(),
@@ -1150,12 +1156,12 @@ where
             .split(['\r', '\n', '>'])
             .map(str::trim)
             .filter(|line| !line.is_empty());
-        let silent = lines.next().is_some_and(|line| line == "NO DATA")
-            && lines.next().is_none();
+        let silent = lines.next().is_some_and(|line| line == "NO DATA") && lines.next().is_none();
         if command == UdsSessionCommand::TesterPresent && silent {
             if owner == UdsSessionOwner::Smart {
                 self.resynchronise_session_target(target, expected).await?;
-                self.unanswered.push((target_key(target, expected), command, Instant::now()));
+                self.unanswered
+                    .push((target_key(target, expected), command, Instant::now()));
             }
             return Ok(ReadEvidence {
                 payload: Vec::new(),
@@ -1172,8 +1178,12 @@ where
                 shared_uncertain: true,
             });
         }
-        if owner != UdsSessionOwner::Smart && command == UdsSessionCommand::Enter
-            && responses.as_slice().iter().any(|item| item.payload.as_slice() == [0x7F, 0x10, 0x78])
+        if owner != UdsSessionOwner::Smart
+            && command == UdsSessionCommand::Enter
+            && responses
+                .as_slice()
+                .iter()
+                .any(|item| item.payload.as_slice() == [0x7F, 0x10, 0x78])
             && responses.as_slice().len() > 1
         {
             let error = "manual activation response is not definitive".to_owned();
@@ -1183,7 +1193,11 @@ where
                 shared_uncertain: false,
             });
         }
-        let sid = if command == UdsSessionCommand::TesterPresent { 0x3E } else { 0x10 };
+        let sid = if command == UdsSessionCommand::TesterPresent {
+            0x3E
+        } else {
+            0x10
+        };
         let mut final_response = None;
         let mut uncertain = false;
         for item in responses.as_slice() {
@@ -1214,7 +1228,8 @@ where
         }
         if owner == UdsSessionOwner::Smart && final_response.is_none() {
             self.resynchronise_session_target(target, expected).await?;
-            self.unanswered.push((target_key(target, expected), command, Instant::now()));
+            self.unanswered
+                .push((target_key(target, expected), command, Instant::now()));
         }
         match final_response {
             Some(payload) if payload.starts_with(&positive) => Ok(ReadEvidence {
@@ -1647,7 +1662,9 @@ where
             .split(['\r', '\n', '>'])
             .map(str::trim)
             .filter(|line| !line.is_empty());
-        if !lines.next().is_some_and(|line| line.eq_ignore_ascii_case("OK"))
+        if !lines
+            .next()
+            .is_some_and(|line| line.eq_ignore_ascii_case("OK"))
             || lines.next().is_some()
         {
             return Err(format!("{error}: {response:?}"));
