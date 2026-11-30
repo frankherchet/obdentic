@@ -1197,6 +1197,12 @@ fn req_040_6_smart_unclean_initial_setup_latches_stop() {
         .block_on(session.read_targeted_with_evidence(&read))
         .is_err());
     assert_eq!(probe.len(), mark);
+    assert!(core
+        .runtime
+        .block_on(session.restore_functional_addressing())
+        .is_err());
+    assert!(core.runtime.block_on(session.read_stored_dtcs()).is_err());
+    assert_eq!(probe.len(), mark);
 }
 
 // REQ-040.6: a positive answer to suppress-positive-response tester-present

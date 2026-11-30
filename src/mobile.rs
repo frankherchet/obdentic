@@ -121,6 +121,7 @@ impl<E: Exchange> MobileCore<E> {
     fn reinitialize(&mut self) -> Result<(), String> {
         self.initialized = false;
         let session = self.session.as_mut().ok_or("session unavailable")?;
+        session.ensure_safe()?;
         self.runtime.block_on(async {
             // The mobile core only drives Carly: verify it before the generic reset.
             crate::adapter::verify_carly(session.exchange_mut()).await?;

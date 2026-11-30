@@ -874,8 +874,16 @@ where
     pub(crate) fn exchange_mut(&mut self) -> &mut E {
         &mut self.exchange
     }
+    pub(crate) fn ensure_safe(&self) -> Result<(), String> {
+        if self.shared_unsafe {
+            Err("shared transport is uncertain; reconnect required".into())
+        } else {
+            Ok(())
+        }
+    }
 
     pub(crate) async fn discover_support(&mut self, highest_page: u8) -> Result<(), String> {
+        self.ensure_safe()?;
         self.supported = discover_pid_support(&mut self.exchange, highest_page).await?;
         Ok(())
     }
@@ -884,6 +892,7 @@ where
     /// … `ATSP0`) plus support discovery. Adapter-specific identity checks stay
     /// with the adapter backend and run before this when a session starts.
     pub(crate) async fn reinitialize(&mut self) -> Result<(), String> {
+        self.ensure_safe()?;
         initialize_elm(&mut self.exchange).await?;
         self.discover_support(crate::vehicle::highest_catalog_page())
             .await?;
@@ -895,6 +904,7 @@ where
     /// Functional operations call this first; it costs nothing unless a
     /// targeted operation ran since the last initialization.
     async fn ensure_functional(&mut self) -> Result<(), String> {
+        self.ensure_safe()?;
         if self.functional_dirty {
             self.reinitialize().await?;
         }
@@ -903,6 +913,7 @@ where
 
     /// Close a targeted job while retaining the Carly reinitialization requirement.
     pub(crate) async fn restore_functional_addressing(&mut self) -> Result<(), String> {
+        self.ensure_safe()?;
         self.configured_target = None;
         self.functional_dirty = true;
         restore_functional(&mut self.exchange).await
@@ -968,6 +979,10 @@ where
         &mut self,
         request: &TargetedMultiReadRequest,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
+        self.ensure_safe().map_err(|error| ReadEvidenceError {
+            error,
+            observations: Vec::new(),
+        })?;
         self.functional_dirty = true;
         let key = target_key(&request.target, &request.expected_responder);
         if self.configured_target.as_ref() != Some(&key) {
@@ -1026,6 +1041,7 @@ where
         &mut self,
         request: &TargetedMode09Request,
     ) -> Result<DiagnosticResponses, String> {
+        self.ensure_safe()?;
         self.functional_dirty = true;
         // These operations restore functional addressing themselves.
         self.configured_target = None;
@@ -1297,6 +1313,10 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
+        self.ensure_safe().map_err(|error| ReadEvidenceError {
+            error,
+            observations: Vec::new(),
+        })?;
         self.functional_dirty = true;
         let key = target_key(target, expected);
         if self.configured_target.as_ref() != Some(&key) {
@@ -1349,6 +1369,10 @@ where
         &mut self,
         request: &TargetedEcuIdentificationRequest,
     ) -> Result<EcuIdentificationReadEvidence, ReadEvidenceError> {
+        self.ensure_safe().map_err(|error| ReadEvidenceError {
+            error,
+            observations: Vec::new(),
+        })?;
         self.functional_dirty = true;
         // These operations restore functional addressing themselves.
         self.configured_target = None;
