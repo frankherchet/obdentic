@@ -675,11 +675,7 @@ fn req_040_5_transient_refusal_codes_are_22_37_92_93() {
         let mut d = drive();
         refuse_activation(&d.probe, code, 2);
         let events = d.pump(2_100, &engine_now);
-        assert_eq!(
-            times(&events, "7E0:1003"),
-            [0, 2_000],
-            "NRC {code:02X}"
-        );
+        assert_eq!(times(&events, "7E0:1003"), [0, 2_000], "NRC {code:02X}");
         assert_eq!(d.entry(0).observed, Observed::Refused(code));
     }
 }
@@ -1089,10 +1085,7 @@ fn req_040_5_correction_4_a_qualifying_read_resets_the_sequence() {
     let events = d.pump(10_000, &engine_now);
     // Reads 3 and 4 qualify at 6000 and 6400; read 5 (7F) loses the session at 6800, which is re-activated at
     // once; read 6 (7F) is unqualified: 2 s backoff, not 4 s and not 60 s.
-    assert_eq!(
-        times(&events, "7E0:1003"),
-        [0, 2_000, 6_000, 6_800, 9_200]
-    );
+    assert_eq!(times(&events, "7E0:1003"), [0, 2_000, 6_000, 6_800, 9_200]);
 }
 
 // ------------------------------------------------------------------------------------------------------
