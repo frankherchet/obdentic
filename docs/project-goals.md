@@ -181,29 +181,29 @@ The default OBDentic capability is read-only.
 Ordinary CLI use, capture, TUI, MCP and AI-assisted diagnosis must remain unable to mutate the vehicle unless the process was explicitly started in a separately reviewed service capability mode.
 
 The explicitly user-started, read-only UDS extended-session job is a separate,
-closed exception for session management (ADR 0003). It can send only `10 03`,
-`10 01`, `3E 80`, Knowledge-listed `22` reads to one identified ECU and, in
-mixed polling, the user's selected standard Mode 01 reads through the existing
-validated engine target. Selected Mode 01 polling continues during the session;
-other functional operations still leave it first. It does not grant a mutating
-service capability. The existing explicit switch stays. In addition, the
-explicit apply of one of the five OBDentic-owned component presets (dpf, egr,
-cooling, turbo, rail; #291) may activate this same closed session once per
-apply when a preset entry exists only as a session-flagged DID of that ECU; it
-is never retried and never happens at start, connection, restore, for vehicle
-presets or profiles, in demo or replay, or from the user-started smart analysis
-(#297), which stays in the default session. Profiles, layouts, MCP calls, AI
-prompts and Knowledge cannot define or change a component preset, activate the
-session or elevate privilege. Successful standard reads keep the
-session; a rejected, unanswered or malformed read ends it. Knowledge reads of
-another ECU and a missing or mismatched engine target also return it to default.
-The core enforces its timeout (ten minutes after activation), target and
-service restrictions, preserves raw evidence and the session state of every
-read, and attempts to return to the default session before other functional
-operations or shutdown. If that return cannot be confirmed, further vehicle
-operations stop until reconnection; a lost link stops keepalive. ECU behaviour
-under mixed polling, preset activation and smart analysis requires separate
-vehicle acceptance (#178).
+closed exception for session management (ADR 0003). The manual switch and
+explicit component-preset apply retain the one-engine target, ten-minute limit,
+tester-present, return and error rules of REQ-027 and REQ-035. A preset applies
+at most one activation and is never automatically retried.
+
+The user-started Smart analysis may manage sessions under REQ-040 and ADR 0006,
+separately from and never concurrently with the manual session. Smart maintains
+per-target observed and app-assumed state; it does not assert an ECU's actual
+session or timeout. When shared transport or response association is uncertain,
+it stops all vehicle traffic and reconnects; a target whose default return cannot
+be confirmed is isolated while other targets continue only if shared state is
+known safe. Smart's sessions are held only while needed and follow the bounded
+retry and maintenance policy of ADR 0006, not the manual ten-minute rule.
+Until the typed Knowledge session marker is merged and pinned, the existing
+engine-only and filename/identifier-prefix eligibility restrictions remain.
+
+Both paths use only the closed `10 03`, `10 01`, `3E 80`, Knowledge-listed
+`22` reads and standard Mode 01 reads through the validated engine target; they
+grant no mutating capability or caller-supplied commands, addresses or DIDs.
+Profiles, layouts, MCP calls, AI prompts and Knowledge cannot activate a session
+or elevate privilege. Raw evidence and session state stay in private recordings.
+ECU behaviour under mixed polling, preset activation and Smart analysis remains
+subject to separate vehicle acceptance (#178).
 
 ### Initial allowed mutation goal
 

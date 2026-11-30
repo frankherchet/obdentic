@@ -1,6 +1,6 @@
 # 0003. Read-only UDS extended-session reads on explicit user action
 Date: 2026-10-28
-Status: accepted; amended 2026-11-14 (mixed OBD2/UDS polling; activation by explicitly applied component presets)
+Status: accepted; amended 2026-11-14 (mixed OBD2/UDS polling; activation by explicitly applied component presets); amended by ADR 0006 for Smart only. The manual and preset paths below retain their limits and error-return rules.
 
 ## Context
 Some EA189 engine DIDs are read by community tools only after `10 03`, the UDS extended diagnostic session (`manufacturers/vag/ea189-engine-session-candidates.yaml` in the Knowledge DB, about 18 DIDs). OBDentic has so far excluded session changes, because the extended session is also where mutating services (actuator tests, coding, adaptation, routines) become reachable. The maintainer decided on 2026-10-28 to offer these values: "unter Diagnose die UDS-Umschaltung umsetzen; dann sollen die erweiterten IDs verfügbar sein, markiert als UDS". A default-session learning run (#249) shows first which of them answer without a switch.
@@ -40,7 +40,7 @@ Option 3:
   - Ordinary (default-session) Knowledge DID reads of the same engine ECU may continue. Knowledge reads of any other ECU leave the session first, like other functional operations.
   - **Component-preset activation (amended 2026-11-14; #291, REQ-035):** besides the explicit switch, the explicit apply of one of the five OBDentic-owned component presets (`dpf`, `egr`, `cooling`, `turbo`, `rail`) in a ready live session may activate the session automatically when an entry exists solely as a session-flagged DID of the one ECU for which the session is offered. It is the same closed operation: exactly `10 03` to that ECU's validated target, the persistent indicator, tester present at most every 2 s, the ten-minute limit, the return and error rules above and no service or read beyond this closed set. Entries of other ECUs stay unavailable.
     - It happens once per apply. It is never retried and never repeated after an end or expiry; only a new explicit apply may activate again. No job may be running.
-    - It never happens at app start, connection, reconnect, selection restore, when applying a vehicle preset or recording profile, in demo or replay, or from smart analysis (#297, REQ-036), which stays in the default session.
+    - Preset activation never happens at app start, connection, reconnect, selection restore, when applying a vehicle preset or recording profile, in demo or replay, or from smart analysis. Smart's separately owned session activation follows ADR 0006 and REQ-040.
     - Component presets are OBDentic-owned and closed. Profiles, layouts, stored vehicle presets, MCP calls, AI prompts and Knowledge gain no privilege, cannot define or change a component preset, and cannot activate the session.
     - If the activation is refused or fails, the preset still selects its default-session entries and marks the UDS entries unavailable with the reason. When the session ends, those entries become unavailable with that reason. Metadata of session-flagged definitions never becomes an ordinary selectable catalog entry before the session is active (REQ-024.5).
     - Recordings mark the preset id, the resolution result per entry and that the activation was requested by a preset, in addition to the session state of every read.
@@ -57,4 +57,4 @@ Option 3:
 - New requirement REQ-027; spike #248 is resolved by this ADR.
 - If an ECU rejects `10 03` (NRC) or misbehaves, the feature stays off for it, and the result is recorded.
 - The amendment supersedes the Mixed-selections pause. REQ-027.3/.4 are amended and REQ-027.6 added for the observable mixed behaviour.
-- Preset activation (2026-11-14) is covered by REQ-035.3/.4 and REQ-027.7. Smart analysis (REQ-036) never activates the session. Whether the engine ECU answers the preset signals in the session on the vehicle is not claimed here; it is hardware evidence of #178.
+- Preset activation (2026-11-14) is covered by REQ-035.3/.4 and REQ-027.7. Smart activation follows ADR 0006 and REQ-040. Whether the engine ECU answers the preset signals in the session on the vehicle is not claimed here; it is hardware evidence of #178.

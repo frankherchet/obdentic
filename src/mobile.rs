@@ -3,6 +3,7 @@ mod assistant;
 pub use assistant::execute_nonblocking;
 pub mod coverage;
 pub(crate) mod knowledge;
+pub(crate) mod register;
 pub mod report;
 pub(crate) mod uds;
 
@@ -27,24 +28,136 @@ use crate::{
     vehicle_knowledge::EcuTargetMapping,
 };
 
+/// What one atomic platform exchange did (REQ-040.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Exchanged {
+    /// The command was sent; the adapter text up to and including the prompt.
+    Response(String),
+    /// Frames arrived outside any request since the last response; the command was **not** sent.
+    Unsolicited(String),
+}
+
 /// Implemented by the platform's synchronous BLE transport on its worker thread.
 pub trait Exchange: Send {
     fn exchange(&mut self, command: &str, timeout: Duration) -> Result<String, String>;
+
+    /// Atomically under the platform's link lock: return the frames buffered since the last response without
+    /// sending, or send and await the response. Transports that never buffer such frames keep the default.
+    fn try_exchange(&mut self, command: &str, timeout: Duration) -> Result<Exchanged, String> {
+        self.exchange(command, timeout).map(Exchanged::Response)
+    }
 }
 
 #[cfg(test)]
 mod acceptance_tests;
 
-struct PlatformExchange<E>(E);
+/// How long the answer of an unanswered Smart session request is still expected (REQ-040.4).
+const LATE_ANSWER_WINDOW: Duration = Duration::from_secs(2);
+
+/// An unanswered Smart request whose answer may still arrive outside a request.
+struct LateAnswer {
+    responder: String,
+    sid: u8,
+    /// The exact positive echo (`50 03`, `62 <DID>`); empty when a positive answer is not expected.
+    positive: Vec<u8>,
+    until: Instant,
+}
+
+impl LateAnswer {
+    /// Same responder and the exact echo: the positive prefix or `7F sid xx`. A wrong echo is not an answer.
+    fn matches(&self, responder: &str, payload: &[u8]) -> bool {
+        self.responder == responder
+            && ((!self.positive.is_empty() && payload.starts_with(&self.positive))
+                || matches!(payload, [0x7F, service, _] if *service == self.sid))
+    }
+}
+
+/// The platform link plus the REQ-040.4/.6 classification of frames that arrived outside a request.
+struct PlatformExchange<E> {
+    link: E,
+    late: Vec<LateAnswer>,
+    /// Latched by an unattributable frame; only a new connection (a new `PlatformExchange`) clears it.
+    uncertain: bool,
+}
+
+impl<E> PlatformExchange<E> {
+    fn new(link: E) -> Self {
+        Self {
+            link,
+            late: Vec::new(),
+            uncertain: false,
+        }
+    }
+
+    /// Discards `frames` when every frame is the answer of exactly one unanswered request; a response-pending
+    /// answer keeps its request expected. Anything else (foreign, truncated, ambiguous or unexpected) is not
+    /// attributable.
+    fn discard_late(&mut self, frames: &str) -> bool {
+        let now = Instant::now();
+        self.late.retain(|late| now < late.until);
+        let Ok(responses) = crate::elm::normalize_isotp_responses(frames, "", "late", false) else {
+            return false;
+        };
+        if responses.is_empty() || !responses.errors().is_empty() {
+            return false;
+        }
+        for response in responses.as_slice() {
+            let Some(responder) = &response.responder else {
+                return false;
+            };
+            let payload = response.payload.as_slice();
+            let matching: Vec<usize> = self
+                .late
+                .iter()
+                .enumerate()
+                .filter(|(_, late)| late.matches(responder.as_str(), payload))
+                .map(|(index, _)| index)
+                .collect();
+            let [index] = matching[..] else {
+                return false;
+            };
+            if !matches!(payload, [0x7F, _, 0x78]) {
+                self.late.remove(index);
+            }
+        }
+        true
+    }
+}
+
 impl<E: Exchange> ElmExchange for PlatformExchange<E> {
     async fn exchange(
         &mut self,
         command: &str,
         timeout: Duration,
     ) -> Result<String, ExchangeError> {
-        self.0
-            .exchange(command, timeout)
-            .map_err(|error| TransportFailure::WriteFailed(error).into())
+        loop {
+            if self.uncertain {
+                return Err(TransportFailure::Unattributed(String::new()).into());
+            }
+            match self.link.try_exchange(command, timeout) {
+                Ok(Exchanged::Response(response)) => return Ok(response),
+                // Discarded late answers were recorded by the platform; retry the unsent command.
+                Ok(Exchanged::Unsolicited(frames)) if self.discard_late(&frames) => {}
+                Ok(Exchanged::Unsolicited(frames)) => {
+                    self.uncertain = true;
+                    return Err(TransportFailure::Unattributed(frames).into());
+                }
+                Err(error) => return Err(TransportFailure::WriteFailed(error).into()),
+            }
+        }
+    }
+
+    fn expect_late_answer(&mut self, responder: &str, sid: u8, positive: &[u8]) {
+        self.late.push(LateAnswer {
+            responder: responder.to_owned(),
+            sid,
+            positive: positive.to_vec(),
+            until: Instant::now() + LATE_ANSWER_WINDOW,
+        });
+    }
+
+    fn transport_uncertain(&self) -> bool {
+        self.uncertain
     }
 }
 
@@ -79,7 +192,7 @@ impl<E: Exchange> MobileCore<E> {
                 .enable_time()
                 .build()
                 .map_err(|error| error.to_string())?,
-            session: Some(ElmSession::new(PlatformExchange(exchange))),
+            session: Some(ElmSession::new(PlatformExchange::new(exchange))),
             initialized: false,
             engine: None,
             vehicle_manufacturer: None,
@@ -121,6 +234,7 @@ impl<E: Exchange> MobileCore<E> {
     fn reinitialize(&mut self) -> Result<(), String> {
         self.initialized = false;
         let session = self.session.as_mut().ok_or("session unavailable")?;
+        session.ensure_safe()?;
         self.runtime.block_on(async {
             // The mobile core only drives Carly: verify it before the generic reset.
             crate::adapter::verify_carly(session.exchange_mut()).await?;
@@ -162,6 +276,14 @@ impl<E: Exchange> MobileCore<E> {
             }
         };
         envelope["uds"] = self.uds_snapshot();
+        // REQ-040.6: typed signal that the platform must close the link and reconnect with full initialisation.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.ensure_safe().is_err())
+        {
+            envelope["transport_uncertain"] = json!(true);
+        }
         envelope.to_string()
     }
 
@@ -969,6 +1091,20 @@ impl<E: Exchange> MobileCore<E> {
             "active":outcome.active,
             "target":outcome.target,
             "responder":outcome.responder,
+            "targets":self.uds.targets.iter().map(|entry| {
+                let now = Instant::now();
+                json!({
+                    "target":entry.target,
+                    "responder":entry.responder,
+                    "owner":entry.owner.as_str(),
+                    "observed":entry.observed.as_str(),
+                    "nrc":entry.nrc(),
+                    "observed_age_ms":entry.observed_at.map(|at| now.saturating_duration_since(at).as_millis()),
+                    "assumed":entry.assumed_at(now).as_str(),
+                    "isolation":entry.isolation.as_str(),
+                    "maintained_age_ms":entry.maintained_at.map(|at| now.saturating_duration_since(at).as_millis())
+                })
+            }).collect::<Vec<_>>(),
             "signals":outcome.signals,
             "observations":response_observations_json(&outcome.observations),
             "error":self.uds_error,
@@ -2320,7 +2456,7 @@ mod tests {
         // second inventory re-initializes with the generic ELM reset (no
         // adapter identity check); the new discovery has no 7E8.
         *core.session.as_mut().unwrap().exchange_mut() =
-            PlatformExchange(Script(VecDeque::from([
+            PlatformExchange::new(Script(VecDeque::from([
                 ("ATZ\r", "ELM327\r>"),
                 ("ATE0\r", "OK\r>"),
                 ("ATL0\r", "OK\r>"),
@@ -2387,7 +2523,7 @@ mod tests {
     ];
 
     fn script_remaining(core: &mut MobileCore<Script>) -> usize {
-        core.session.as_mut().unwrap().exchange_mut().0 .0.len()
+        core.session.as_mut().unwrap().exchange_mut().link.0.len()
     }
 
     #[test]

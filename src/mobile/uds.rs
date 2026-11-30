@@ -1,9 +1,11 @@
 use std::time::{Duration, Instant};
 
+use super::register::{Owner, Register, SessionEntry};
+
 use crate::{
     elm::{
-        ElmExchange, ElmSession, ReadEvidence, ResponderIdentity, ResponseObservation,
-        UdsSessionCommand,
+        ElmExchange, ElmSession, ReadEvidence, ReadEvidenceError, ResponderIdentity,
+        ResponseObservation, SessionCommandError, UdsSessionCommand, UdsSessionOwner,
     },
     knowledge_db::KnowledgeDefinition,
     runtime_state::Activity,
@@ -41,6 +43,7 @@ pub(crate) struct UdsSessionState {
     candidate_ids: Vec<String>,
     activated_at: Option<Instant>,
     last_tester_present: Option<Instant>,
+    pub(crate) targets: Register,
 }
 
 pub(crate) struct UdsSessionOutcome {
@@ -160,6 +163,16 @@ impl UdsSessionState {
             Ok(authorization) => authorization,
             Err(error) => return self.outcome(Vec::new(), Some(error)),
         };
+        let Some(address) = target.address() else {
+            return self.outcome(Vec::new(), Some("invalid validated ECU target".into()));
+        };
+        if let Err(error) = self
+            .targets
+            .claim(address.value(), responder.as_str(), Owner::Manual)
+            .map(SessionEntry::activation_started)
+        {
+            return self.outcome(Vec::new(), Some(error));
+        }
         self.target = Some(target);
         self.responder = Some(responder);
         self.authorization = Some(authorization);
@@ -177,6 +190,7 @@ impl UdsSessionState {
                 self.status = UdsSessionStatus::Active;
                 self.activated_at = Some(now);
                 self.last_tester_present = Some(now);
+                self.with_entry(|entry| entry.activated(Instant::now(), now));
                 self.outcome(evidence.observations, None)
             }
             Ok(evidence) => {
@@ -187,11 +201,15 @@ impl UdsSessionState {
                 )
                 .await
             }
+            Err(error) if error.shared_uncertain => {
+                self.mark_indeterminate(error.error, error.observations)
+            }
             Err(error) => {
-                if has_expected_negative_session_response(
+                if let Some(nrc) = expected_negative_session_response(
                     &error.observations,
                     self.responder.as_ref().unwrap(),
                 ) {
+                    self.with_entry(|entry| entry.refused(nrc));
                     self.mark_inactive();
                     self.outcome(error.observations, Some(error.error))
                 } else {
@@ -249,7 +267,11 @@ impl UdsSessionState {
         {
             Ok(evidence) => {
                 self.last_tester_present = Some(now);
+                self.with_entry(|entry| entry.maintained(now));
                 self.outcome(evidence.observations, None)
+            }
+            Err(error) if error.shared_uncertain => {
+                self.mark_indeterminate(error.error, error.observations)
             }
             Err(error) => {
                 self.cleanup_after_error(session, error.error, error.observations)
@@ -338,8 +360,108 @@ impl UdsSessionState {
             }
         }
     }
+    /// Smart-owner session command (REQ-040.4/.6): the session classifies the answer, the register records it
+    /// per target. A target-local failure isolates only that entry; shared uncertainty marks every entry.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn smart_command<E: ElmExchange>(
+        &mut self,
+        session: &mut ElmSession<E>,
+        command: UdsSessionCommand,
+        target: &RequestTarget,
+        responder: &ResponderIdentity,
+        now: Instant,
+    ) -> Result<ReadEvidence, SessionCommandError> {
+        let key = smart_key(target, responder).map_err(smart_refusal)?;
+        let entry = self
+            .targets
+            .claim(&key.0, &key.1, Owner::Smart)
+            .map_err(smart_refusal)?;
+        if entry.is_isolated() && command != UdsSessionCommand::Leave {
+            return Err(smart_refusal("the target is isolated".into()));
+        }
+        let result = session
+            .uds_session_command_for(command, target, responder, UdsSessionOwner::Smart)
+            .await;
+        self.record_smart(&key, command, responder, &result, now);
+        result
+    }
+
+    /// Smart-owner Knowledge DID read; reads never renew a session (REQ-040.2).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn smart_read<E: ElmExchange>(
+        &mut self,
+        session: &mut ElmSession<E>,
+        definition: &KnowledgeDefinition,
+        target: &RequestTarget,
+        responder: &ResponderIdentity,
+    ) -> Result<ReadEvidence, ReadEvidenceError> {
+        let refusal = |error: String| ReadEvidenceError {
+            error,
+            observations: Vec::new(),
+        };
+        let key = smart_key(target, responder).map_err(refusal)?;
+        let entry = self
+            .targets
+            .claim(&key.0, &key.1, Owner::Smart)
+            .map_err(refusal)?;
+        if entry.is_isolated() {
+            return Err(refusal("the target is isolated".into()));
+        }
+        let result = session
+            .read_knowledge_for(definition, target, responder, UdsSessionOwner::Smart)
+            .await;
+        if session.ensure_safe().is_err() {
+            self.targets.mark_all_unconfirmed();
+        }
+        result
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn record_smart(
+        &mut self,
+        key: &(String, String),
+        command: UdsSessionCommand,
+        responder: &ResponderIdentity,
+        result: &Result<ReadEvidence, SessionCommandError>,
+        now: Instant,
+    ) {
+        if matches!(result, Err(error) if error.shared_uncertain) {
+            self.targets.mark_all_unconfirmed();
+            return;
+        }
+        let Some(entry) = self.targets.find_mut(&key.0, &key.1) else {
+            return;
+        };
+        match (command, result) {
+            (UdsSessionCommand::Enter, Ok(evidence))
+                if evidence.payload.starts_with(&[0x50, 0x03]) =>
+            {
+                entry.activated(Instant::now(), now);
+            }
+            (UdsSessionCommand::Leave, Ok(evidence))
+                if evidence.payload.starts_with(&[0x50, 0x01]) =>
+            {
+                entry.returned_to_default();
+            }
+            (UdsSessionCommand::TesterPresent, Ok(_)) => entry.maintained(now),
+            // The window refusal sent nothing and observed nothing.
+            (_, Err(error)) if error.observations.is_empty() => {}
+            (UdsSessionCommand::Enter, Err(error)) => {
+                // A final refusal is observed; a silent, busy or pending activation may still have entered the
+                // session, so it is only unconfirmed. Neither isolates.
+                match expected_negative_session_response(&error.observations, responder) {
+                    Some(nrc) => entry.refused(nrc),
+                    None => entry.unconfirmed(),
+                }
+            }
+            (UdsSessionCommand::Leave, Err(_)) => entry.return_failed(),
+            (UdsSessionCommand::TesterPresent, Err(_)) => entry.unconfirmed(),
+            _ => {}
+        }
+    }
 
     pub(crate) fn on_disconnect(&mut self) {
+        self.targets.mark_all_unconfirmed();
         if self.is_active() {
             self.status = UdsSessionStatus::Indeterminate;
             self.candidate_ids.clear();
@@ -366,6 +488,7 @@ impl UdsSessionState {
             .await
         {
             Ok(evidence) if evidence.payload.starts_with(&[0x50, 0x01]) => {
+                self.observe_default();
                 self.mark_inactive();
                 self.outcome(evidence.observations, None)
             }
@@ -398,6 +521,7 @@ impl UdsSessionState {
             .await
         {
             Ok(evidence) if evidence.payload.starts_with(&[0x50, 0x01]) => {
+                self.observe_default();
                 observations.extend(evidence.observations);
                 self.mark_inactive();
                 self.outcome(observations, Some(error))
@@ -436,6 +560,24 @@ impl UdsSessionState {
             .map_err(|error| error.to_string())
     }
 
+    fn key(&self) -> Option<(String, String)> {
+        let target = self.target.as_ref().and_then(RequestTarget::address)?;
+        let responder = self.responder.as_ref()?;
+        Some((target.value().to_owned(), responder.as_str().to_owned()))
+    }
+
+    fn with_entry(&mut self, change: impl FnOnce(&mut SessionEntry)) {
+        if let Some((target, responder)) = self.key() {
+            if let Some(entry) = self.targets.find_mut(&target, &responder) {
+                change(entry);
+            }
+        }
+    }
+
+    fn observe_default(&mut self) {
+        self.with_entry(SessionEntry::returned_to_default);
+    }
+
     fn mark_inactive(&mut self) {
         self.status = UdsSessionStatus::Inactive;
         self.authorization = None;
@@ -450,6 +592,7 @@ impl UdsSessionState {
         observations: Vec<ResponseObservation>,
     ) -> UdsSessionOutcome {
         self.status = UdsSessionStatus::Indeterminate;
+        self.targets.mark_all_unconfirmed();
         self.authorization = None;
         self.candidate_ids.clear();
         self.activated_at = None;
@@ -497,38 +640,56 @@ impl UdsSessionState {
     }
 }
 
-/// True only when the expected responder gave one unequivocal, final negative
-/// response to the session request (`7F 10 <NRC>`, NRC not busyRepeatRequest
-/// 0x21 or responsePending 0x78). Pending, busy, mixed, conflicting, empty or
-/// foreign-responder evidence is not definitive: the ECU may still have
-/// entered the extended session, so the caller must attempt to return to the
-/// default session and fail closed if that is unconfirmed (#291, #310).
-fn has_expected_negative_session_response(
+#[cfg_attr(not(test), allow(dead_code))]
+fn smart_key(
+    target: &RequestTarget,
+    responder: &ResponderIdentity,
+) -> Result<(String, String), String> {
+    let address = target
+        .address()
+        .filter(|_| {
+            target.context().protocol() == &Protocol::Obd2
+                && target.context().addressing() == &AddressingContext::Physical
+        })
+        .ok_or_else(|| "invalid validated ECU target".to_owned())?;
+    Ok((address.value().to_owned(), responder.as_str().to_owned()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn smart_refusal(error: String) -> SessionCommandError {
+    SessionCommandError {
+        error,
+        observations: Vec::new(),
+        shared_uncertain: false,
+    }
+}
+
+/// An unequivocal attributed manual activation refusal. Pending or busy
+/// evidence never proves that the manual activation failed.
+fn expected_negative_session_response(
     observations: &[ResponseObservation],
     expected: &ResponderIdentity,
-) -> bool {
-    let mut final_rejection: Option<&[u8]> = None;
+) -> Option<u8> {
+    let mut final_rejection = None;
     for response in observations
         .iter()
         .flat_map(|observation| &observation.responses)
     {
-        let from_expected = response
+        if !response
             .responder
             .as_deref()
-            .is_some_and(|responder| responder.eq_ignore_ascii_case(expected.as_str()));
-        let is_final_nrc = matches!(
-            response.payload.as_slice(),
-            [0x7F, 0x10, nrc] if !matches!(nrc, 0x21 | 0x78)
-        );
-        if !from_expected
-            || !is_final_nrc
-            || final_rejection.is_some_and(|first| first != response.payload.as_slice())
+            .is_some_and(|responder| responder.eq_ignore_ascii_case(expected.as_str()))
         {
-            return false;
+            return None;
         }
-        final_rejection = Some(response.payload.as_slice());
+        match response.payload.as_slice() {
+            [0x7F, 0x10, nrc] if !matches!(nrc, 0x21 | 0x78) && final_rejection.is_none() => {
+                final_rejection = Some(*nrc);
+            }
+            _ => return None,
+        }
     }
-    final_rejection.is_some()
+    final_rejection
 }
 
 fn authorize_candidate(

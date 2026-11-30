@@ -205,6 +205,22 @@ public final class AcceptanceRunner extends Instrumentation {
             } finally { NativeCore.destroy(core); }
             passed("Mutation/raw-command rejection and deterministic offline re-decoding");
 
+            // REQ-040.6: frames the link buffered outside a request reach the core through the JNI tag; an
+            // unattributable frame stops the session before anything is sent, and it stays stopped.
+            int[] sent={0};
+            long stray=NativeCore.create(new NativeCore.Exchange() {
+                public String exchange(String command,long timeout){ sent[0]++; throw new AssertionError("Nothing may be sent after an unattributable frame"); }
+                @Override public String tryExchange(String command,long timeout){ return "U7E9 03 7F 10 11\r>"; }
+            });
+            try {
+                for(int attempt=0;attempt<2;attempt++){
+                    JSONObject stopped=new JSONObject(NativeCore.execute(stray,"initialize",""));
+                    require(!stopped.optBoolean("ok")&&stopped.toString().contains("reconnect required"),"REQ-040.6 unattributable frame stops before sending: "+stopped);
+                }
+                require(sent[0]==0,"REQ-040.6 nothing is sent after an unattributable frame");
+            } finally { NativeCore.destroy(stray); }
+            passed("REQ-040.6 unattributable buffered frames stop the core before any send");
+
             service.setDemo();
             waitFor(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"),"reconnect demo");
             legacyRecordingWithRemovedActions();
@@ -222,6 +238,8 @@ public final class AcceptanceRunner extends Instrumentation {
             passed("Known vehicles: VIN-keyed records, stored odometer, demo/replay isolation, selection, rename, delete, corrupt-store and write-failure safety, header chip on every tab");
             ReconnectAcceptance.run(service,getTargetContext());
             passed("Automatic connection (REQ-020): policy schedule 2/5/10/30/60/120 s then 5 min and reset, foreground wakes a waiting attempt (REQ-020.10), known adapter stored/replaced app-private, retries only to the known address, manual disconnect/stop/demo/replay end attempts, switch default on and persisted, partial recording kept and same-profile continuation, Bluetooth/permission off shows the reason and resumes, no job repeated; fake adapter link, no real BLE (direct GATT connect, engine start/stop and app restart remain for #178)");
+            TransportStopAcceptance.run(service,getTargetContext());
+            passed("REQ-040.6 stop-all: a stray frame stops the core, the service closes the link and reconnects through the automatic reconnection (new core, full initialisation) and reads again through the new link (fake links, obdentic-acc only)");
             AutoRecordingAcceptance.run(service,getTargetContext());
             passed("Continuous recording (REQ-028): starts before the first adapter byte with the handshake, ends with a marker, attempts failing after the link is up leave an error file, unreachable adapters leave no file and seal no log (REQ-028.12), 'Jetzt exportieren' rotates, seals and exports (REQ-028.11), named recordings replace and resume it, rotation by size and age without a gap, persistent switch, unwritable folder keeps the session alive, explicit delete only, replay re-derives the vehicle");
             AppLogAcceptance.run(service,getTargetContext());

@@ -9,13 +9,16 @@
 //! Limits (stated, not hidden):
 //! * The virtual clock drives the adapter model (reply latency, timeouts, ECU S3 timer). `MobileCore` itself
 //!   still uses `std::time::Instant` for keepalive/expiry and `SystemTime` for result timestamps.
-//! * Draining stale notification bytes before a write is the platform transport's job (Kotlin GATT layer), not
-//!   the Rust seam's. The hostile default here keeps late bytes until the next request, so these scenarios prove
-//!   what the Rust layer does when the platform hands it such bytes; they do not test the Java framing.
+//! * Late bytes: the hostile default keeps them and prefixes them to the next diagnostic reply, proving what the
+//!   Rust layer does when handed such bytes. `TraceProbe::buffer_unsolicited` instead models the production link
+//!   (`BleTransport`), which buffers them and returns them from `try_exchange` without sending (REQ-040.4); the
+//!   Java framing itself is covered by the Android acceptance run, not here.
 #![allow(dead_code)] // The pub(super) API is for the parent acceptance tests.
 
 use super::*;
-use crate::mobile::execute_nonblocking;
+use crate::elm::ElmExchange;
+use crate::mobile::register::{Assumed, Isolation, Observed};
+use crate::mobile::{execute_nonblocking, Exchanged, PlatformExchange};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 const S3_MS: u64 = 5_000;
@@ -127,6 +130,21 @@ impl TraceProbe {
     /// Idle virtual time (no sleeping).
     pub(super) fn advance_ms(&self, ms: u64) {
         self.sim.lock().unwrap().now += ms;
+    }
+
+    /// REQ-040.4: model the production platform link (`BleTransport`), which buffers frames that arrive outside
+    /// a request and returns them from `try_exchange` without sending, instead of the hostile default that
+    /// prefixes them to the next reply.
+    pub(super) fn buffer_unsolicited(&self) {
+        self.sim.lock().unwrap().buffered = true;
+    }
+
+    /// Adapter lines that arrive while no request is outstanding.
+    pub(super) fn arrive(&self, lines: &[&str]) {
+        let mut sim = self.sim.lock().unwrap();
+        sim.stale
+            .extend(lines.iter().map(|line| (*line).to_owned()));
+        sim.stale_any = true;
     }
 
     /// The next request with this exact wire (and, when given, this selected request header) is answered by
@@ -261,6 +279,18 @@ impl Exchange for VirtualAdapter {
         }
         let timeout_ms = timeout.as_millis() as u64;
         self.sim.lock().unwrap().handle(command, timeout_ms)
+    }
+
+    fn try_exchange(&mut self, command: &str, timeout: Duration) -> Result<Exchanged, String> {
+        {
+            let mut sim = self.sim.lock().unwrap();
+            if sim.buffered && !sim.stale.is_empty() {
+                let frames = std::mem::take(&mut sim.stale);
+                sim.stale_any = false;
+                return Ok(Exchanged::Unsolicited(format!("{}\r>", frames.join("\r"))));
+            }
+        }
+        self.exchange(command, timeout).map(Exchanged::Response)
     }
 }
 
@@ -510,6 +540,8 @@ struct Sim {
     stale_any: bool,
     orphan: Vec<String>,
     link_up: bool,
+    /// The platform buffers frames outside a request instead of prefixing them (see `buffer_unsolicited`).
+    buffered: bool,
     // adapter state, reset by ATZ / a new connection
     echo: bool,
     headers: bool,
@@ -533,6 +565,7 @@ impl Sim {
             stale_any: false,
             orphan: Vec::new(),
             link_up: true,
+            buffered: false,
             echo: true,
             headers: false,
             spaces: true,
@@ -817,6 +850,868 @@ pub(super) fn run_fault_cases() {
     req_046_16_unconfirmed_routing_stops_without_an_assumed_target();
     req_046_17_a_failed_return_to_default_session_stops_all_diagnosis();
     req_046_18_disconnect_fails_the_request_and_reconnect_cannot_fulfill_it();
+}
+
+// REQ-040.12: the manual owner writes the same per-target observations and
+// assumptions that the Smart owner will use.
+#[test]
+fn req_040_12_manual_activation_updates_the_target_register() {
+    let (mut core, _probe) = engaged();
+    let result = run(&mut core, "uds.enable", "");
+    assert_eq!(result["uds"]["targets"][0]["target"], "7E0", "{result}");
+    assert_eq!(result["uds"]["targets"][0]["responder"], "7E8", "{result}");
+    assert_eq!(
+        result["uds"]["targets"][0]["observed"], "extended",
+        "{result}"
+    );
+    assert_eq!(
+        result["uds"]["targets"][0]["assumed"], "extended",
+        "{result}"
+    );
+}
+
+// REQ-040.12: the shared register must not retain an extended assumption after
+// the manual owner receives an attributed positive return to default.
+#[test]
+fn req_040_12_manual_close_updates_the_target_register() {
+    let (mut core, _probe) = engaged();
+    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    let result = run(&mut core, "uds.disable", "");
+    assert_eq!(
+        result["uds"]["targets"][0]["observed"], "default",
+        "{result}"
+    );
+    assert_eq!(
+        result["uds"]["targets"][0]["assumed"], "default",
+        "{result}"
+    );
+}
+
+// REQ-040.6: a failed default-session return cannot leave an extended assumption.
+#[test]
+fn req_040_6_unconfirmed_close_preserves_observation_not_assumption() {
+    let (mut core, probe) = engaged();
+    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    probe.script("1001\r", Some("7E0"), Behavior::reply(&["7E8 03 7F 10 22"]));
+    let result = run(&mut core, "uds.disable", "");
+    assert_eq!(
+        result["uds"]["targets"][0]["observed"], "extended",
+        "{result}"
+    );
+    assert_eq!(
+        result["uds"]["targets"][0]["assumed"], "unconfirmed",
+        "{result}"
+    );
+}
+
+// REQ-040.6: suppressed tester-present maintains the target without creating
+// a new ECU observation.
+#[test]
+fn req_040_6_suppressed_keepalive_renews_only_assumption() {
+    let (mut core, _probe) = engaged();
+    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    let before = core.uds.targets[0].clone();
+    let sent = before.maintained_at.unwrap() + Duration::from_secs(2);
+    core.runtime
+        .block_on(core.uds.tick(core.session.as_mut().unwrap(), sent));
+    let after = &core.uds.targets[0];
+    assert_eq!(after.observed_at, before.observed_at);
+    assert_eq!(after.maintained_at, Some(sent));
+}
+
+// REQ-040.12: a successful manual DID read does not renew the shared entry's
+// activation/maintenance timestamp.
+#[test]
+fn req_040_12_manual_read_does_not_renew_maintenance() {
+    let (mut core, _probe) = engaged();
+    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    let before = core.uds.targets[0].maintained_at;
+    assert!(value_of(&run(&mut core, "read", SESSION_KEY)).is_some());
+    assert_eq!(core.uds.targets[0].maintained_at, before);
+}
+
+// The shared register exposes an unconfirmed assumption after the four-second
+// horizon; the later scheduler will use it for re-verification.
+#[test]
+fn session_register_marks_an_overdue_assumption_unconfirmed() {
+    let (mut core, _probe) = engaged();
+    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    core.uds
+        .targets
+        .find_mut("7E0", "7E8")
+        .unwrap()
+        .maintained_at = Some(Instant::now() - Duration::from_secs(5));
+    let result = run(&mut core, "catalog", "");
+    assert_eq!(
+        result["uds"]["targets"][0]["observed"], "extended",
+        "{result}"
+    );
+    assert_eq!(
+        result["uds"]["targets"][0]["assumed"], "unconfirmed",
+        "{result}"
+    );
+}
+
+// REQ-040.6: an unanswered activation is not evidence that the target stayed
+// in default; a failed cleanup leaves its assumption unconfirmed.
+#[test]
+fn req_040_6_unanswered_activation_has_no_observation() {
+    let (mut core, probe) = engaged();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let result = run(&mut core, "uds.enable", "");
+    assert_eq!(result["uds"]["targets"][0]["observed"], "never", "{result}");
+    assert_eq!(
+        result["uds"]["targets"][0]["assumed"], "unconfirmed",
+        "{result}"
+    );
+}
+
+// REQ-040.6: only an attributed final refusal establishes the refusal code.
+#[test]
+fn req_040_6_final_activation_refusal_is_observed() {
+    let (mut core, probe) = engaged();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["7E8 03 7F 10 22"]));
+    let result = run(&mut core, "uds.enable", "");
+    assert_eq!(
+        result["uds"]["targets"][0]["observed"], "refused",
+        "{result}"
+    );
+    assert_eq!(result["uds"]["targets"][0]["nrc"], 0x22, "{result}");
+    assert_eq!(
+        result["uds"]["targets"][0]["assumed"], "default",
+        "{result}"
+    );
+}
+
+fn smart_reg(
+    core: &mut MobileCore<VirtualAdapter>,
+    command: crate::elm::UdsSessionCommand,
+) -> Result<crate::elm::ReadEvidence, crate::elm::SessionCommandError> {
+    let (target, responder) = core.engine_target().unwrap();
+    core.runtime.block_on(core.uds.smart_command(
+        core.session.as_mut().unwrap(),
+        command,
+        &target,
+        &responder,
+        Instant::now(),
+    ))
+}
+
+// REQ-040.4, REQ-040.6: a foreign frame alongside a positive response must
+// not establish the observation or cause a cleanup request on an unsafe link.
+#[test]
+fn req_040_4_foreign_activation_response_stops_without_cleanup() {
+    let (mut core, probe) = engaged();
+    probe.script(
+        "1003\r",
+        Some("7E0"),
+        Behavior::reply(&["7E8 06 50 03 00 32 01 F4", "7E9 02 50 03"]),
+    );
+    let mark = probe.len();
+    let error = smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter).unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    assert_eq!(core.uds.targets[0].observed, Observed::Never);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+    assert_eq!(
+        probe.wires_since(mark),
+        [ATSH_ENGINE, ATCRA_ENGINE, "1003\r"]
+    );
+}
+
+// REQ-040.4: a valid final response cannot hide a truncated foreign frame.
+#[test]
+fn req_040_4_truncated_activation_response_stops_without_cleanup() {
+    let (mut core, probe) = engaged();
+    probe.script(
+        "1003\r",
+        Some("7E0"),
+        Behavior::reply(&["7E8 06 50 03 00 32 01 F4", "7E9 10 0A 62 12"]),
+    );
+    let mark = probe.len();
+    let error = smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter).unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    assert_eq!(core.uds.targets[0].observed, Observed::Never);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+    assert_eq!(
+        probe.wires_since(mark),
+        [ATSH_ENGINE, ATCRA_ENGINE, "1003\r"]
+    );
+}
+
+// REQ-040.4, REQ-040.6: uncertain target setup is a shared-state stop, not an
+// invitation to send cleanup traffic using an unverified header.
+#[test]
+fn req_040_4_unclean_session_setup_stops_without_cleanup() {
+    let (mut core, probe) = engaged();
+    probe.script(ATSH_ENGINE, None, Behavior::reply(&["OK", "unexpected"]));
+    let mark = probe.len();
+    let error = smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter).unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    assert_eq!(core.uds.targets[0].observed, Observed::Never);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+    assert_eq!(probe.wires_since(mark), [ATSH_ENGINE]);
+}
+
+// REQ-040.4, REQ-040.6: NO DATA is not a clean suppressed reply when another
+// adapter error accompanies it.
+#[test]
+fn req_040_6_unclean_suppressed_reply_stops_without_cleanup() {
+    let (mut core, probe) = engaged();
+    smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter).unwrap();
+    probe.script(
+        "3E80\r",
+        Some("7E0"),
+        Behavior::reply(&["NO DATA", "ERROR"]),
+    );
+    let mark = probe.len();
+    let error = smart_reg(&mut core, crate::elm::UdsSessionCommand::TesterPresent).unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    assert_eq!(core.uds.targets[0].observed, Observed::Extended);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+    assert_eq!(probe.wires_since(mark), ["3E80\r"]);
+}
+
+// REQ-040.4: a Smart-owned activation attributes a single positive final
+// response after response-pending; this must not change the manual policy.
+#[test]
+fn req_040_4_smart_pending_then_positive_is_attributed() {
+    let (mut core, probe) = engaged();
+    probe.script(
+        "1003\r",
+        Some("7E0"),
+        Behavior::reply(&["7E8 03 7F 10 78", "7E8 06 50 03 00 32 01 F4"]),
+    );
+    let (target, responder) = core.engine_target().unwrap();
+    let result = core
+        .runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ));
+    assert!(result.is_ok(), "{result:?}");
+}
+
+// REQ-040.4: a Smart-owned silent exchange immediately re-establishes the
+// same target's header and response filter before any subsequent request.
+#[test]
+fn req_040_4_smart_silent_keepalive_resynchronises() {
+    let (mut core, probe) = engaged();
+    let (target, responder) = core.engine_target().unwrap();
+    let session = core.session.as_mut().unwrap();
+    core.runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap();
+    let mark = probe.len();
+    core.runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::TesterPresent,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap();
+    assert_eq!(
+        probe.wires_since(mark),
+        ["3E80\r", ATSH_ENGINE, ATCRA_ENGINE]
+    );
+}
+
+// REQ-040.4: a silent Smart request is not repeated inside its late window.
+#[test]
+fn req_040_4_smart_silent_request_is_not_immediately_repeated() {
+    let (mut core, probe) = engaged();
+    let (target, responder) = core.engine_target().unwrap();
+    let session = core.session.as_mut().unwrap();
+    core.runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap();
+    core.runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::TesterPresent,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap();
+    let mark = probe.len();
+    let result = core.runtime.block_on(session.uds_session_command_for(
+        crate::elm::UdsSessionCommand::TesterPresent,
+        &target,
+        &responder,
+        crate::elm::UdsSessionOwner::Smart,
+    ));
+    assert!(result.is_err());
+    assert_eq!(probe.len(), mark);
+}
+
+fn smart(
+    core: &mut MobileCore<VirtualAdapter>,
+    command: crate::elm::UdsSessionCommand,
+) -> Result<crate::elm::ReadEvidence, crate::elm::SessionCommandError> {
+    let (target, responder) = core.engine_target().unwrap();
+    core.runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            command,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+}
+
+fn smart_read_definition(
+    core: &MobileCore<VirtualAdapter>,
+) -> crate::knowledge_db::KnowledgeDefinition {
+    core.knowledge
+        .as_ref()
+        .unwrap()
+        .learning_candidates()
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.definition.semantic() == "air.intercooler_outlet_temperature")
+        .unwrap()
+        .definition
+}
+
+fn smart_read(
+    core: &mut MobileCore<VirtualAdapter>,
+    definition: &crate::knowledge_db::KnowledgeDefinition,
+) -> Result<crate::elm::ReadEvidence, crate::elm::ReadEvidenceError> {
+    let (target, responder) = core.engine_target().unwrap();
+    core.runtime.block_on(core.uds.smart_read(
+        core.session.as_mut().unwrap(),
+        definition,
+        &target,
+        &responder,
+    ))
+}
+
+// REQ-040.4: pending is intermediate; exactly one correctly echoed final answer is accepted.
+#[test]
+fn req_040_4_smart_did_pending_then_final_is_attributed() {
+    let (mut core, probe) = engaged();
+    let definition = smart_read_definition(&core);
+    let did = definition.operation().did();
+    let command = format!("22{did:04X}\r");
+    let final_frame = format!("7E8 04 62 {:02X} {:02X} 00", did >> 8, did & 0xFF);
+    probe.script(
+        &command,
+        Some("7E0"),
+        Behavior::reply(&["7E8 03 7F 22 78", &final_frame]),
+    );
+    let result = smart_read(&mut core, &definition).unwrap();
+    assert_eq!(result.payload, [0x62, (did >> 8) as u8, did as u8, 0]);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+}
+
+// REQ-040.4, REQ-040.6: foreign, truncated and multiple final frames stop all further traffic.
+#[test]
+fn req_040_6_smart_did_unassociated_or_extra_response_stops() {
+    for extra in ["7E9 03 7F 22 31", "7E8 10 0A 62 12", "7E8 03 7F 22 31"] {
+        let (mut core, probe) = engaged();
+        let definition = smart_read_definition(&core);
+        let did = definition.operation().did();
+        let command = format!("22{did:04X}\r");
+        let final_frame = format!("7E8 04 62 {:02X} {:02X} 00", did >> 8, did & 0xFF);
+        probe.script(
+            &command,
+            Some("7E0"),
+            Behavior::reply(&[&final_frame, extra]),
+        );
+        assert!(smart_read(&mut core, &definition).is_err(), "{extra}");
+        assert!(
+            core.session.as_ref().unwrap().ensure_safe().is_err(),
+            "{extra}"
+        );
+        let mark = probe.len();
+        assert!(smart_read(&mut core, &definition).is_err());
+        assert!(probe.wires_since(mark).is_empty());
+    }
+}
+
+// REQ-040.4: a silent DID resynchronises before a late answer is discarded.
+#[test]
+fn req_040_4_smart_silent_did_resynchronises_and_discards_late_answer() {
+    let (mut core, probe) = engaged();
+    probe.buffer_unsolicited();
+    let definition = smart_read_definition(&core);
+    let did = definition.operation().did();
+    let command = format!("22{did:04X}\r");
+    probe.script(&command, Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let mark = probe.len();
+    assert!(smart_read(&mut core, &definition).is_err());
+    assert_eq!(
+        probe.wires_since(mark),
+        [
+            ATSH_ENGINE,
+            ATCRA_ENGINE,
+            &command,
+            ATSH_ENGINE,
+            ATCRA_ENGINE
+        ]
+    );
+    let late = format!("7E8 04 62 {:02X} {:02X} 00", did >> 8, did & 0xFF);
+    probe.arrive(&[&late]);
+    assert!(smart(&mut core, crate::elm::UdsSessionCommand::Leave).is_ok());
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    let mark = probe.len();
+    assert!(smart_read(&mut core, &definition).is_err());
+    assert!(
+        probe.wires_since(mark).is_empty(),
+        "same DID not repeated in the late window"
+    );
+}
+
+// REQ-040.12: the manual and the Smart owner never hold sessions at the same time.
+#[test]
+fn req_040_12_smart_cannot_claim_while_the_manual_session_is_active() {
+    let (mut core, probe) = engaged();
+    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    let mark = probe.len();
+    let error = smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter).unwrap_err();
+    assert!(!error.shared_uncertain);
+    assert!(probe.wires_since(mark).is_empty());
+    assert_eq!(
+        core.uds.targets[0].owner,
+        crate::mobile::register::Owner::Manual
+    );
+}
+
+// REQ-040.6: stop-all is a typed signal in the action envelope (not error text), so the platform closes the link
+// and reconnects with full initialisation. A clean envelope does not carry it.
+#[test]
+fn req_040_6_the_envelope_carries_a_typed_transport_uncertain_signal() {
+    let (mut core, probe) = engaged();
+    let clean = run(&mut core, "catalog", "");
+    assert!(clean.get("transport_uncertain").is_none(), "{clean}");
+    probe.buffer_unsolicited();
+    probe.arrive(&["7E9 03 7F 10 11"]);
+    let mark = probe.len();
+    let stopped = run(&mut core, "read", "engine.rpm");
+    assert_eq!(stopped["ok"], false, "{stopped}");
+    assert_eq!(stopped["transport_uncertain"], true, "{stopped}");
+    assert!(probe.wires_since(mark).is_empty());
+}
+
+// REQ-040.6: a confirmed Smart close (positive 50 01) records the default session for that target.
+#[test]
+fn req_040_6_smart_close_records_the_default_session() {
+    use crate::elm::UdsSessionCommand::{Enter, Leave};
+    let (mut core, _probe) = engaged();
+    smart_reg(&mut core, Enter).unwrap();
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Extended);
+    smart_reg(&mut core, Leave).unwrap();
+    assert_eq!(core.uds.targets[0].observed, Observed::Default);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Default);
+}
+
+// REQ-040.6: reconnect is a new core on a new connection; it clears the stop-all latch and sends again after
+// full initialisation.
+#[test]
+fn req_040_6_a_new_connection_clears_the_stop_and_initialises_fully() {
+    let (mut core, probe) = engaged();
+    probe.script(ATSH_ENGINE, None, Behavior::reply(&["OK", "unexpected"]));
+    assert!(
+        smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter)
+            .unwrap_err()
+            .shared_uncertain
+    );
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    drop(core);
+    probe.reconnect(false);
+    let mut fresh = MobileCore::new(VirtualAdapter {
+        sim: probe.sim.clone(),
+        gauge: probe.gauge.clone(),
+    })
+    .unwrap();
+    let mark = probe.len();
+    establish(&mut fresh);
+    assert_eq!(probe.wires_since(mark)[..FULL_INIT.len()], FULL_INIT);
+    assert!(fresh.session.as_ref().unwrap().ensure_safe().is_ok());
+    let mark = probe.len();
+    smart_reg(&mut fresh, crate::elm::UdsSessionCommand::Enter).unwrap();
+    assert!(probe.wires_since(mark).contains(&"1003\r".to_owned()));
+}
+
+fn late_link() -> (PlatformExchange<VirtualAdapter>, TraceProbe) {
+    let (adapter, probe) = adapter_only();
+    probe.buffer_unsolicited();
+    (PlatformExchange::new(adapter), probe)
+}
+
+fn send(link: &mut PlatformExchange<VirtualAdapter>, command: &str) -> Result<String, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(link.exchange(command, Duration::from_secs(1)))
+        .map_err(String::from)
+}
+
+// REQ-040.4: the late answer of an unanswered Smart request, delivered by the platform before the next send, is
+// discarded once and the next command is still sent.
+#[test]
+fn req_040_4_late_answer_is_discarded_before_the_next_send() {
+    let (mut core, probe) = engaged();
+    probe.buffer_unsolicited();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let unanswered = smart(&mut core, crate::elm::UdsSessionCommand::Enter);
+    assert!(unanswered.is_err(), "{unanswered:?}");
+    probe.arrive(&["7E8 06 50 03 00 32 01 F4"]);
+    let mark = probe.len();
+    smart(&mut core, crate::elm::UdsSessionCommand::TesterPresent).unwrap();
+    assert_eq!(probe.wires_since(mark)[0], "3E80\r");
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+}
+
+// REQ-040.6: a frame that matches no unanswered request stops all traffic before anything is sent, until a new
+// connection.
+#[test]
+fn req_040_6_unattributed_frame_stops_before_the_next_send() {
+    let (mut core, probe) = engaged();
+    probe.buffer_unsolicited();
+    probe.arrive(&["7E9 03 7F 10 11"]);
+    let mark = probe.len();
+    let stopped = smart(&mut core, crate::elm::UdsSessionCommand::TesterPresent);
+    assert!(stopped.is_err(), "{stopped:?}");
+    let read = smart(&mut core, crate::elm::UdsSessionCommand::Leave);
+    assert!(read.is_err(), "{read:?}");
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    assert!(probe.wires_since(mark).is_empty());
+}
+
+// REQ-040.4: response pending keeps the request expected, so pending and final answer are both discarded.
+#[test]
+fn req_040_4_late_pending_and_final_answer_are_discarded() {
+    let (mut link, probe) = late_link();
+    link.expect_late_answer("7E8", 0x10, &[0x50, 0x03]);
+    probe.arrive(&["7E8 03 7F 10 78", "7E8 06 50 03 00 32 01 F4"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert_eq!(probe.len(), 1);
+    assert!(!link.transport_uncertain());
+}
+
+// REQ-040.4, REQ-040.6: an answer is attributed only to exactly one unanswered request; two candidates, a second
+// answer for one request, or a truncated frame stop without sending.
+#[test]
+fn req_040_6_ambiguous_repeated_or_truncated_late_frames_stop() {
+    for (expected, frames) in [
+        (2, &["7E8 06 50 03 00 32 01 F4"][..]),
+        (1, &["7E8 06 50 03 00 32 01 F4", "7E8 02 50 03"][..]),
+        (1, &["7E8 10 14 50 03"][..]),
+        (0, &["7E8 06 50 03 00 32 01 F4"][..]),
+    ] {
+        let (mut link, probe) = late_link();
+        for _ in 0..expected {
+            link.expect_late_answer("7E8", 0x10, &[0x50, 0x03]);
+        }
+        probe.arrive(frames);
+        assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
+        assert!(link.transport_uncertain(), "{frames:?}");
+        assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
+        assert_eq!(probe.len(), 0, "{frames:?}");
+    }
+}
+
+// REQ-040.4: a late frame is attributed by responder and the exact echo. A wrong DID echo, or a `50 01` after an
+// unanswered `10 03`, is unattributable and stops all traffic; two unanswered DIDs stay distinct.
+#[test]
+fn req_040_4_late_frames_need_the_exact_echo() {
+    for (expected, frames) in [
+        (&[0x62, 0x13, 0x56][..], &["7E8 05 62 13 57 00 64"][..]),
+        (&[0x50, 0x03][..], &["7E8 02 50 01"][..]),
+        (&[0x50, 0x03][..], &["7E9 02 50 03"][..]),
+        (&[][..], &["7E8 02 7E 00"][..]),
+    ] {
+        let (mut link, probe) = late_link();
+        let sid = if expected.is_empty() {
+            0x3E
+        } else {
+            expected[0] - 0x40
+        };
+        link.expect_late_answer("7E8", sid, expected);
+        probe.arrive(frames);
+        assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
+        assert!(link.transport_uncertain(), "{frames:?}");
+        assert_eq!(probe.len(), 0, "{frames:?}");
+    }
+    let (mut link, probe) = late_link();
+    link.expect_late_answer("7E8", 0x22, &[0x62, 0x13, 0x56]);
+    link.expect_late_answer("7E8", 0x22, &[0x62, 0x16, 0x28]);
+    probe.arrive(&["7E8 05 62 13 56 00 64"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert!(!link.transport_uncertain());
+    probe.arrive(&["7E8 05 62 16 28 0B 54"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert!(!link.transport_uncertain());
+}
+
+// REQ-040.4, REQ-040.6: an unclean resynchronisation makes shared state
+// uncertain and prevents a following vehicle command.
+#[test]
+fn req_040_4_smart_unclean_resynchronisation_is_uncertain() {
+    let (mut core, probe) = engaged();
+    let (target, responder) = core.engine_target().unwrap();
+    let session = core.session.as_mut().unwrap();
+    core.runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap();
+    probe.script(
+        ATSH_ENGINE,
+        Some("7E0"),
+        Behavior::reply(&["OK", "unexpected"]),
+    );
+    let mark = probe.len();
+    let result = core
+        .runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::TesterPresent,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap_err();
+    assert!(result.shared_uncertain);
+    assert_eq!(probe.wires_since(mark), ["3E80\r", ATSH_ENGINE]);
+    let mark = probe.len();
+    assert!(core
+        .runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::Leave,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart
+        ))
+        .is_err());
+    assert_eq!(probe.len(), mark);
+}
+
+// REQ-040.6: an unclean initial Smart header setup latches the stop before any
+// later command, even when the caller tries another target operation.
+#[test]
+fn req_040_6_smart_unclean_initial_setup_latches_stop() {
+    let (mut core, probe) = engaged();
+    let (target, responder) = core.engine_target().unwrap();
+    probe.script(ATSH_ENGINE, None, Behavior::reply(&["OK", "unexpected"]));
+    let session = core.session.as_mut().unwrap();
+    assert!(
+        core.runtime
+            .block_on(session.uds_session_command_for(
+                crate::elm::UdsSessionCommand::Enter,
+                &target,
+                &responder,
+                crate::elm::UdsSessionOwner::Smart
+            ))
+            .unwrap_err()
+            .shared_uncertain
+    );
+    let mark = probe.len();
+    assert!(core
+        .runtime
+        .block_on(session.uds_session_command_for(
+            crate::elm::UdsSessionCommand::Leave,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart
+        ))
+        .is_err());
+    assert_eq!(probe.len(), mark);
+    let read = crate::elm::TargetedReadRequest::new(
+        crate::prepare_read("engine.rpm").unwrap(),
+        target.clone(),
+        responder.clone(),
+    )
+    .unwrap();
+    assert!(core
+        .runtime
+        .block_on(session.read_targeted_with_evidence(&read))
+        .is_err());
+    assert_eq!(probe.len(), mark);
+    assert!(core
+        .runtime
+        .block_on(session.restore_functional_addressing())
+        .is_err());
+    assert!(core.runtime.block_on(session.read_stored_dtcs()).is_err());
+    assert_eq!(probe.len(), mark);
+}
+
+// REQ-040.6: a positive answer to suppress-positive-response tester-present
+// is not the adapter's required NO DATA evidence.
+#[test]
+fn req_040_6_unsuppressed_keepalive_stops_without_cleanup() {
+    let (mut core, probe) = engaged();
+    smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter).unwrap();
+    probe.script("3E80\r", Some("7E0"), Behavior::reply(&["7E8 02 7E 00"]));
+    let mark = probe.len();
+    let error = smart_reg(&mut core, crate::elm::UdsSessionCommand::TesterPresent).unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    assert_eq!(core.uds.targets[0].observed, Observed::Extended);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+    assert_eq!(probe.wires_since(mark), ["3E80\r"]);
+}
+
+fn smart_second(
+    core: &mut MobileCore<VirtualAdapter>,
+    command: crate::elm::UdsSessionCommand,
+) -> Result<crate::elm::ReadEvidence, crate::elm::SessionCommandError> {
+    let target = RequestTarget::concrete(
+        ProtocolContext::new(Protocol::Obd2, AddressingContext::Physical),
+        RequestAddress::new("elm-header", "7E1"),
+    );
+    let responder = crate::elm::ResponderIdentity::ElmHeader("7E9".into());
+    core.runtime.block_on(core.uds.smart_command(
+        core.session.as_mut().unwrap(),
+        command,
+        &target,
+        &responder,
+        Instant::now(),
+    ))
+}
+
+// REQ-040.3, REQ-040.6, REQ-040.12: each validated target has its own register entry. A target-local failure
+// isolates only that ECU; the other keeps its state and maintenance.
+#[test]
+fn req_040_6_isolating_one_target_leaves_the_other_maintained() {
+    use crate::elm::UdsSessionCommand::{Enter, Leave, TesterPresent};
+    let (mut core, probe) = engaged();
+    probe.add_ecu("7E1", "7E9");
+    smart_reg(&mut core, Enter).unwrap();
+    smart_second(&mut core, Enter).unwrap();
+    assert_eq!(core.uds.targets.len(), 2);
+    // Two unanswered closes (the same request is not repeated inside its 2 s window).
+    probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    assert!(smart_reg(&mut core, Leave).is_err());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(smart_reg(&mut core, Leave).is_err());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::ReturnUnconfirmed);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+    assert_eq!(core.uds.targets[1].isolation, Isolation::Open);
+    assert_eq!(core.uds.targets[1].assumed, Assumed::Extended);
+    let mark = probe.len();
+    assert!(
+        smart_reg(&mut core, Enter).is_err(),
+        "no further activation"
+    );
+    assert!(probe.wires_since(mark).is_empty());
+    smart_second(&mut core, TesterPresent).unwrap();
+    assert_eq!(core.uds.targets[1].assumed, Assumed::Extended);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+    // Only a confirmed 50 01 clears the isolation (a close is still allowed; the late window passes first).
+    std::thread::sleep(Duration::from_millis(2100));
+    smart_reg(&mut core, Leave).unwrap();
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    assert_eq!(core.uds.targets[0].observed, Observed::Default);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Default);
+}
+
+// REQ-040.6, REQ-040.4: an unconfirmed close is attempted at most twice, then the target is isolated; one
+// failed attempt does not isolate.
+#[test]
+fn req_040_6_one_unconfirmed_close_is_not_isolation() {
+    use crate::elm::UdsSessionCommand::{Enter, Leave};
+    let (mut core, probe) = engaged();
+    smart_reg(&mut core, Enter).unwrap();
+    probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    assert!(smart_reg(&mut core, Leave).is_err());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+}
+
+// REQ-040.6: a final activation refusal is observed, never isolation; a manual refusal does not block Smart.
+#[test]
+fn req_040_6_refusal_does_not_isolate_and_does_not_block_smart() {
+    use crate::elm::UdsSessionCommand::Enter;
+    let (mut core, probe) = engaged();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["7E8 03 7F 10 22"]));
+    let manual = run(&mut core, "uds.enable", "");
+    assert_eq!(manual["data"]["active"], false, "{manual}");
+    assert_eq!(core.uds.targets[0].observed, Observed::Refused(0x22));
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    smart_reg(&mut core, Enter).unwrap();
+    assert_eq!(
+        core.uds.targets[0].owner,
+        crate::mobile::register::Owner::Smart
+    );
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Extended);
+    // And a Smart refusal does not isolate either.
+    let (mut other, probe) = engaged();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["7E8 03 7F 10 22"]));
+    assert!(smart_reg(&mut other, Enter).is_err());
+    assert_eq!(other.uds.targets[0].observed, Observed::Refused(0x22));
+    assert_eq!(other.uds.targets[0].isolation, Isolation::Open);
+}
+
+// REQ-040.4: a silent keepalive is local to the request: no isolation, and no repeat within the 2 s window.
+#[test]
+fn req_040_4_silent_keepalive_never_isolates() {
+    use crate::elm::UdsSessionCommand::{Enter, TesterPresent};
+    let (mut core, probe) = engaged();
+    smart_reg(&mut core, Enter).unwrap();
+    probe.script("3E80\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    smart_reg(&mut core, TesterPresent).unwrap();
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    let mark = probe.len();
+    assert!(smart_reg(&mut core, TesterPresent).is_err());
+    assert!(probe.wires_since(mark).is_empty());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+}
+
+// REQ-040.6: shared uncertainty marks every entry unconfirmed and stops all traffic.
+#[test]
+fn req_040_6_shared_uncertainty_affects_every_target() {
+    use crate::elm::UdsSessionCommand::{Enter, TesterPresent};
+    let (mut core, probe) = engaged();
+    probe.add_ecu("7E1", "7E9");
+    smart_reg(&mut core, Enter).unwrap();
+    smart_second(&mut core, Enter).unwrap();
+    probe.script("3E80\r", Some("7E1"), Behavior::reply(&["7E9 02 7E 00"]));
+    let error = smart_second(&mut core, TesterPresent).unwrap_err();
+    assert!(error.shared_uncertain);
+    for entry in core.uds.targets.iter() {
+        assert_eq!(entry.assumed, Assumed::Unconfirmed, "{entry:?}");
+        assert_eq!(entry.observed, Observed::Extended, "{entry:?}");
+    }
+    let mark = probe.len();
+    assert!(smart_reg(&mut core, TesterPresent).is_err());
+    assert!(probe.wires_since(mark).is_empty());
+}
+
+// REQ-040.4: a setup acknowledgement containing an extra line is not a clean
+// acknowledgement, even when it also contains OK.
+#[test]
+fn req_040_4_unclean_target_setup_never_sends_the_read() {
+    let (mut core, probe) = engaged();
+    probe.script(ATSH_ENGINE, None, Behavior::reply(&["OK", "unexpected"]));
+    let mark = probe.len();
+
+    let result = run(&mut core, "read", KEY);
+
+    assert!(value_of(&result).is_none(), "{result}");
+    assert_eq!(probe.wires_since(mark), [ATSH_ENGINE]);
 }
 
 // REQ-046.2: a second request while one exchange is outstanding is refused with a typed busy result, sends

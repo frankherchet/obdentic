@@ -478,6 +478,7 @@ public final class ObdService extends Service {
         int serial=record(event); // captured under the same lock as the raw write
         if(action.equals("read")) coverageFact(argument,result,event,serial); // REQ-038.9: the fact follows the raw read it classifies
         Link active = transport; if(mode.equals("live") && active != null && !active.isOpen()) throw new IOException("BLE-Verbindung beendet; bitte neu verbinden");
+        if(result.optBoolean("transport_uncertain")) throw new IOException("Unzugeordnete Adapterantwort; Verbindung wird neu aufgebaut"); // REQ-040.6: stop-all; fail() closes the link, the reconnection creates a new core with full initialisation
         return result;
     }
     /** #256: a Knowledge signal can share its semantic with a standard PID (or with another ECU's signal), so its id here is the core's key; the semantic stays as "meaning" for labels. */
