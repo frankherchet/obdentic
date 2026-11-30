@@ -87,10 +87,11 @@ pub(crate) trait ElmExchange: Send {
         command_timeout: Duration,
     ) -> impl Future<Output = Result<String, ExchangeError>> + Send;
 
-    /// REQ-040.4: a Smart session request from `responder` with service `sid` stayed unanswered; its answer may
-    /// still arrive outside any request for 2 s and is then discarded once. Transports that never deliver frames
-    /// outside a request ignore this.
-    fn expect_late_answer(&mut self, _responder: &str, _sid: u8) {}
+    /// REQ-040.4: a Smart request from `responder` with service `sid` stayed unanswered; its answer may still
+    /// arrive outside any request for 2 s and is then discarded once, but only as `positive` (the exact
+    /// positive echo, empty when a positive answer is not expected) or `7F sid xx`. Transports that never
+    /// deliver frames outside a request ignore this.
+    fn expect_late_answer(&mut self, _responder: &str, _sid: u8, _positive: &[u8]) {}
 
     /// REQ-040.6: true once the transport received frames it could not attribute; it sends nothing until a new
     /// connection replaces it.
@@ -870,6 +871,15 @@ impl UdsSessionCommand {
             Self::Enter | Self::Leave => 0x10,
         }
     }
+
+    /// The positive answer's exact echo (`50 03`, `50 01`); a suppressed `3E 80` has none.
+    pub(crate) fn positive_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Enter => &[0x50, 0x03],
+            Self::Leave => &[0x50, 0x01],
+            Self::TesterPresent => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1248,8 +1258,11 @@ where
                 self.resynchronise_session_target(target, expected).await?;
                 self.unanswered
                     .push((target_key(target, expected), command, Instant::now()));
-                self.exchange
-                    .expect_late_answer(expected.as_str(), command.service());
+                self.exchange.expect_late_answer(
+                    expected.as_str(),
+                    command.service(),
+                    command.positive_prefix(),
+                );
             }
             return Ok(ReadEvidence {
                 payload: Vec::new(),
@@ -1303,8 +1316,11 @@ where
             self.resynchronise_session_target(target, expected).await?;
             self.unanswered
                 .push((target_key(target, expected), command, Instant::now()));
-            self.exchange
-                .expect_late_answer(expected.as_str(), command.service());
+            self.exchange.expect_late_answer(
+                expected.as_str(),
+                command.service(),
+                command.positive_prefix(),
+            );
         }
         match final_response {
             Some(payload) if payload.starts_with(&positive) => Ok(ReadEvidence {
@@ -1501,7 +1517,11 @@ where
                 })?;
             self.unanswered_dids
                 .push((target_key(target, expected), did, Instant::now()));
-            self.exchange.expect_late_answer(expected.as_str(), 0x22);
+            self.exchange.expect_late_answer(
+                expected.as_str(),
+                0x22,
+                &[0x62, (did >> 8) as u8, did as u8],
+            );
             let error = "UDS DID unanswered".to_owned();
             return Err(ReadEvidenceError {
                 observations: vec![responses.observation_for_target(expected, Some(error.clone()))],

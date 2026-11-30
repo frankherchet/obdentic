@@ -1384,7 +1384,7 @@ fn req_040_6_unattributed_frame_stops_before_the_next_send() {
 #[test]
 fn req_040_4_late_pending_and_final_answer_are_discarded() {
     let (mut link, probe) = late_link();
-    link.expect_late_answer("7E8", 0x10);
+    link.expect_late_answer("7E8", 0x10, &[0x50, 0x03]);
     probe.arrive(&["7E8 03 7F 10 78", "7E8 06 50 03 00 32 01 F4"]);
     assert!(send(&mut link, "ATI\r").is_ok());
     assert_eq!(probe.len(), 1);
@@ -1403,7 +1403,7 @@ fn req_040_6_ambiguous_repeated_or_truncated_late_frames_stop() {
     ] {
         let (mut link, probe) = late_link();
         for _ in 0..expected {
-            link.expect_late_answer("7E8", 0x10);
+            link.expect_late_answer("7E8", 0x10, &[0x50, 0x03]);
         }
         probe.arrive(frames);
         assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
@@ -1411,6 +1411,39 @@ fn req_040_6_ambiguous_repeated_or_truncated_late_frames_stop() {
         assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
         assert_eq!(probe.len(), 0, "{frames:?}");
     }
+}
+
+// REQ-040.4: a late frame is attributed by responder and the exact echo. A wrong DID echo, or a `50 01` after an
+// unanswered `10 03`, is unattributable and stops all traffic; two unanswered DIDs stay distinct.
+#[test]
+fn req_040_4_late_frames_need_the_exact_echo() {
+    for (expected, frames) in [
+        (&[0x62, 0x13, 0x56][..], &["7E8 05 62 13 57 00 64"][..]),
+        (&[0x50, 0x03][..], &["7E8 02 50 01"][..]),
+        (&[0x50, 0x03][..], &["7E9 02 50 03"][..]),
+        (&[][..], &["7E8 02 7E 00"][..]),
+    ] {
+        let (mut link, probe) = late_link();
+        let sid = if expected.is_empty() {
+            0x3E
+        } else {
+            expected[0] - 0x40
+        };
+        link.expect_late_answer("7E8", sid, expected);
+        probe.arrive(frames);
+        assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
+        assert!(link.transport_uncertain(), "{frames:?}");
+        assert_eq!(probe.len(), 0, "{frames:?}");
+    }
+    let (mut link, probe) = late_link();
+    link.expect_late_answer("7E8", 0x22, &[0x62, 0x13, 0x56]);
+    link.expect_late_answer("7E8", 0x22, &[0x62, 0x16, 0x28]);
+    probe.arrive(&["7E8 05 62 13 56 00 64"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert!(!link.transport_uncertain());
+    probe.arrive(&["7E8 05 62 16 28 0B 54"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert!(!link.transport_uncertain());
 }
 
 // REQ-040.4, REQ-040.6: an unclean resynchronisation makes shared state

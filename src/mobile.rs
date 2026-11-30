@@ -54,11 +54,28 @@ mod acceptance_tests;
 /// How long the answer of an unanswered Smart session request is still expected (REQ-040.4).
 const LATE_ANSWER_WINDOW: Duration = Duration::from_secs(2);
 
+/// An unanswered Smart request whose answer may still arrive outside a request.
+struct LateAnswer {
+    responder: String,
+    sid: u8,
+    /// The exact positive echo (`50 03`, `62 <DID>`); empty when a positive answer is not expected.
+    positive: Vec<u8>,
+    until: Instant,
+}
+
+impl LateAnswer {
+    /// Same responder and the exact echo: the positive prefix or `7F sid xx`. A wrong echo is not an answer.
+    fn matches(&self, responder: &str, payload: &[u8]) -> bool {
+        self.responder == responder
+            && ((!self.positive.is_empty() && payload.starts_with(&self.positive))
+                || matches!(payload, [0x7F, service, _] if *service == self.sid))
+    }
+}
+
 /// The platform link plus the REQ-040.4/.6 classification of frames that arrived outside a request.
 struct PlatformExchange<E> {
     link: E,
-    /// `(responder, service id, expected until)` of unanswered Smart session requests.
-    late: Vec<(String, u8, Instant)>,
+    late: Vec<LateAnswer>,
     /// Latched by an unattributable frame; only a new connection (a new `PlatformExchange`) clears it.
     uncertain: bool,
 }
@@ -77,7 +94,7 @@ impl<E> PlatformExchange<E> {
     /// attributable.
     fn discard_late(&mut self, frames: &str) -> bool {
         let now = Instant::now();
-        self.late.retain(|(_, _, until)| now < *until);
+        self.late.retain(|late| now < late.until);
         let Ok(responses) = crate::elm::normalize_isotp_responses(frames, "", "late", false) else {
             return false;
         };
@@ -93,11 +110,7 @@ impl<E> PlatformExchange<E> {
                 .late
                 .iter()
                 .enumerate()
-                .filter(|(_, (expected, sid, _))| {
-                    expected == responder.as_str()
-                        && (payload.first() == Some(&(sid + 0x40))
-                            || matches!(payload, [0x7F, service, _] if service == sid))
-                })
+                .filter(|(_, late)| late.matches(responder.as_str(), payload))
                 .map(|(index, _)| index)
                 .collect();
             let [index] = matching[..] else {
@@ -134,12 +147,13 @@ impl<E: Exchange> ElmExchange for PlatformExchange<E> {
         }
     }
 
-    fn expect_late_answer(&mut self, responder: &str, sid: u8) {
-        self.late.push((
-            responder.to_owned(),
+    fn expect_late_answer(&mut self, responder: &str, sid: u8, positive: &[u8]) {
+        self.late.push(LateAnswer {
+            responder: responder.to_owned(),
             sid,
-            Instant::now() + LATE_ANSWER_WINDOW,
-        ));
+            positive: positive.to_vec(),
+            until: Instant::now() + LATE_ANSWER_WINDOW,
+        });
     }
 
     fn transport_uncertain(&self) -> bool {
