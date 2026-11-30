@@ -990,13 +990,18 @@ fn req_040_4_foreign_activation_response_stops_without_cleanup() {
         Behavior::reply(&["7E8 06 50 03 00 32 01 F4", "7E9 02 50 03"]),
     );
     let mark = probe.len();
-    let result = run(&mut core, "uds.enable", "");
-    assert_eq!(result["data"]["active"], false, "{result}");
-    assert_eq!(result["uds"]["targets"][0]["observed"], "never", "{result}");
-    assert_eq!(
-        result["uds"]["targets"][0]["assumed"], "unconfirmed",
-        "{result}"
-    );
+    let (target, responder) = core.engine_target().unwrap();
+    let error = core
+        .runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
     assert_eq!(
         probe.wires_since(mark),
         [ATSH_ENGINE, ATCRA_ENGINE, "1003\r"]
@@ -1013,9 +1018,18 @@ fn req_040_4_truncated_activation_response_stops_without_cleanup() {
         Behavior::reply(&["7E8 06 50 03 00 32 01 F4", "7E9 10 0A 62 12"]),
     );
     let mark = probe.len();
-    let result = run(&mut core, "uds.enable", "");
-    assert_eq!(result["data"]["active"], false, "{result}");
-    assert_eq!(result["uds"]["targets"][0]["observed"], "never", "{result}");
+    let (target, responder) = core.engine_target().unwrap();
+    let error = core
+        .runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
     assert_eq!(
         probe.wires_since(mark),
         [ATSH_ENGINE, ATCRA_ENGINE, "1003\r"]
@@ -1029,9 +1043,18 @@ fn req_040_4_unclean_session_setup_stops_without_cleanup() {
     let (mut core, probe) = engaged();
     probe.script(ATSH_ENGINE, None, Behavior::reply(&["OK", "unexpected"]));
     let mark = probe.len();
-    let result = run(&mut core, "uds.enable", "");
-    assert_eq!(result["data"]["active"], false, "{result}");
-    assert_eq!(result["uds"]["state"], "indeterminate", "{result}");
+    let (target, responder) = core.engine_target().unwrap();
+    let error = core
+        .runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
     assert_eq!(probe.wires_since(mark), [ATSH_ENGINE]);
 }
 
@@ -1040,21 +1063,32 @@ fn req_040_4_unclean_session_setup_stops_without_cleanup() {
 #[test]
 fn req_040_6_unclean_suppressed_reply_stops_without_cleanup() {
     let (mut core, probe) = engaged();
-    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    let (target, responder) = core.engine_target().unwrap();
+    core.runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap();
     probe.script(
         "3E80\r",
         Some("7E0"),
         Behavior::reply(&["NO DATA", "ERROR"]),
     );
     let mark = probe.len();
-    let now = core.uds.targets[0].maintained_at.unwrap() + Duration::from_secs(2);
-    let outcome = core
+    let error = core
         .runtime
-        .block_on(core.uds.tick(core.session.as_mut().unwrap(), now));
-    assert_eq!(
-        outcome.status,
-        crate::mobile::uds::UdsSessionStatus::Indeterminate
-    );
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::TesterPresent,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
     assert_eq!(probe.wires_since(mark), ["3E80\r"]);
 }
 
@@ -1335,17 +1369,28 @@ fn req_040_6_smart_unclean_initial_setup_latches_stop() {
 #[test]
 fn req_040_6_unsuppressed_keepalive_stops_without_cleanup() {
     let (mut core, probe) = engaged();
-    assert_eq!(run(&mut core, "uds.enable", "")["data"]["active"], true);
+    let (target, responder) = core.engine_target().unwrap();
+    core.runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::Enter,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap();
     probe.script("3E80\r", Some("7E0"), Behavior::reply(&["7E8 02 7E 00"]));
     let mark = probe.len();
-    let now = core.uds.targets[0].maintained_at.unwrap() + Duration::from_secs(2);
-    let outcome = core
+    let error = core
         .runtime
-        .block_on(core.uds.tick(core.session.as_mut().unwrap(), now));
-    assert_eq!(
-        outcome.status,
-        crate::mobile::uds::UdsSessionStatus::Indeterminate
-    );
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            crate::elm::UdsSessionCommand::TesterPresent,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+        .unwrap_err();
+    assert!(error.shared_uncertain);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
     assert_eq!(probe.wires_since(mark), ["3E80\r"]);
 }
 

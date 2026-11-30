@@ -1168,7 +1168,8 @@ where
                 return Err(SessionCommandError {
                     error,
                     observations: Vec::new(),
-                    shared_uncertain: true,
+                    shared_uncertain: owner == UdsSessionOwner::Smart
+                        || self.exchange.transport_uncertain(),
                 });
             }
             self.configured_target = Some(key);
@@ -1188,7 +1189,8 @@ where
                 SessionCommandError {
                     error: error.to_string(),
                     observations: Vec::new(),
-                    shared_uncertain: true,
+                    shared_uncertain: owner == UdsSessionOwner::Smart
+                        || self.exchange.transport_uncertain(),
                 }
             })?;
         let responses = normalize_isotp_responses(&response, wire.trim(), "UDS session", false)
@@ -1197,9 +1199,43 @@ where
                 SessionCommandError {
                     error,
                     observations: Vec::new(),
-                    shared_uncertain: true,
+                    shared_uncertain: owner == UdsSessionOwner::Smart
+                        || self.exchange.transport_uncertain(),
                 }
             })?;
+        if owner == UdsSessionOwner::Manual {
+            if command == UdsSessionCommand::TesterPresent
+                && responses.is_empty()
+                && response
+                    .split(['\r', '\n', '>'])
+                    .map(str::trim)
+                    .any(|line| line == "NO DATA")
+            {
+                return Ok(ReadEvidence {
+                    payload: Vec::new(),
+                    observations: vec![responses.observation(None)],
+                });
+            }
+            return match targeted_payload(&responses, expected) {
+                Ok(payload) if payload.starts_with(&positive) => Ok(ReadEvidence {
+                    payload,
+                    observations: vec![responses.observation_for_target(expected, None)],
+                }),
+                result => {
+                    let error = match result {
+                        Ok(payload) => format!("UDS session rejected: {}", crate::hex(&payload)),
+                        Err(error) => error,
+                    };
+                    Err(SessionCommandError {
+                        observations: vec![
+                            responses.observation_for_target(expected, Some(error.clone()))
+                        ],
+                        error,
+                        shared_uncertain: false,
+                    })
+                }
+            };
+        }
         let mut lines = response
             .split(['\r', '\n', '>'])
             .map(str::trim)
@@ -1226,21 +1262,6 @@ where
                 observations: vec![responses.observation_for_target(expected, Some(error.clone()))],
                 error,
                 shared_uncertain: true,
-            });
-        }
-        if owner != UdsSessionOwner::Smart
-            && command == UdsSessionCommand::Enter
-            && responses
-                .as_slice()
-                .iter()
-                .any(|item| item.payload.as_slice() == [0x7F, 0x10, 0x78])
-            && responses.as_slice().len() > 1
-        {
-            let error = "manual activation response is not definitive".to_owned();
-            return Err(SessionCommandError {
-                observations: vec![responses.observation_for_target(expected, Some(error.clone()))],
-                error,
-                shared_uncertain: false,
             });
         }
         let sid = if command == UdsSessionCommand::TesterPresent {
