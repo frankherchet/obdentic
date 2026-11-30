@@ -1504,7 +1504,15 @@ where
         ),
     ] {
         let response = exchange.exchange(&command, Duration::from_secs(3)).await?;
-        require_response(&response, "OK", true, error)?;
+        let mut lines = response
+            .split(['\r', '\n', '>'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        if !lines.next().is_some_and(|line| line.eq_ignore_ascii_case("OK"))
+            || lines.next().is_some()
+        {
+            return Err(format!("{error}: {response:?}"));
+        }
     }
     Ok(())
 }

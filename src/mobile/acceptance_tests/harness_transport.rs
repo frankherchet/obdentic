@@ -819,6 +819,20 @@ pub(super) fn run_fault_cases() {
     req_046_18_disconnect_fails_the_request_and_reconnect_cannot_fulfill_it();
 }
 
+// REQ-040.4: a setup acknowledgement containing an extra line is not a clean
+// acknowledgement, even when it also contains OK.
+#[test]
+fn req_040_4_unclean_target_setup_never_sends_the_read() {
+    let (mut core, probe) = engaged();
+    probe.script(ATSH_ENGINE, None, Behavior::reply(&["OK", "unexpected"]));
+    let mark = probe.len();
+
+    let result = run(&mut core, "read", KEY);
+
+    assert!(value_of(&result).is_none(), "{result}");
+    assert_eq!(probe.wires_since(mark), [ATSH_ENGINE]);
+}
+
 // REQ-046.2: a second request while one exchange is outstanding is refused with a typed busy result, sends
 // nothing, and the adapter probe observes at most one outstanding request. This proves the Rust owner lock
 // (`execute_nonblocking`), not the Kotlin GATT framing.
