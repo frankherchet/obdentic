@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::register::{Isolation, Owner, Register, SessionEntry};
+use super::register::{Owner, Register, SessionEntry};
 
 use crate::{
     elm::{
@@ -412,17 +412,6 @@ impl UdsSessionState {
             .await;
         if session.ensure_safe().is_err() {
             self.targets.mark_all_unconfirmed();
-        } else if let Err(error) = &result {
-            let silent = !error.observations.is_empty()
-                && error
-                    .observations
-                    .iter()
-                    .all(|observation| observation.responses.is_empty());
-            if silent {
-                if let Some(entry) = self.targets.find_mut(&key.0, &key.1) {
-                    entry.isolate(Isolation::Silent);
-                }
-            }
         }
         result
     }
@@ -458,12 +447,14 @@ impl UdsSessionState {
             // The window refusal sent nothing and observed nothing.
             (_, Err(error)) if error.observations.is_empty() => {}
             (UdsSessionCommand::Enter, Err(error)) => {
+                // A final refusal is observed; a silent, busy or pending activation may still have entered the
+                // session, so it is only unconfirmed. Neither isolates.
                 match expected_negative_session_response(&error.observations, responder) {
                     Some(nrc) => entry.refused(nrc),
-                    None => entry.isolate(Isolation::Silent),
+                    None => entry.unconfirmed(),
                 }
             }
-            (UdsSessionCommand::Leave, Err(_)) => entry.isolate(Isolation::ReturnUnconfirmed),
+            (UdsSessionCommand::Leave, Err(_)) => entry.return_failed(),
             (UdsSessionCommand::TesterPresent, Err(_)) => entry.unconfirmed(),
             _ => {}
         }

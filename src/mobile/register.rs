@@ -61,12 +61,11 @@ impl Assumed {
     }
 }
 
-/// Target-local standing. Anything but `Open` takes the target out of reads and further activation.
+/// Target-local standing. Only an unconfirmed return to the default session isolates a target: no reads and
+/// no further activation, only bounded close attempts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Isolation {
     Open,
-    Refused,
-    Silent,
     ReturnUnconfirmed,
 }
 
@@ -74,12 +73,13 @@ impl Isolation {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
-            Self::Refused => "refused",
-            Self::Silent => "silent",
             Self::ReturnUnconfirmed => "return_unconfirmed",
         }
     }
 }
+
+/// `10 01` attempts per close (REQ-040.6).
+const MAX_RETURN_ATTEMPTS: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SessionEntry {
@@ -91,6 +91,7 @@ pub(crate) struct SessionEntry {
     pub(crate) assumed: Assumed,
     pub(crate) maintained_at: Option<Instant>,
     pub(crate) isolation: Isolation,
+    return_failures: u8,
 }
 
 impl SessionEntry {
@@ -104,6 +105,7 @@ impl SessionEntry {
             assumed: Assumed::Unconfirmed,
             maintained_at: None,
             isolation: Isolation::Open,
+            return_failures: 0,
         }
     }
 
@@ -143,20 +145,22 @@ impl SessionEntry {
         self.observed_at = Some(observed_at);
         self.assumed = Assumed::Extended;
         self.maintained_at = Some(maintained_at);
-        self.isolation = Isolation::Open;
     }
 
+    /// A confirmed `50 01` also clears isolation and the failed-attempt count.
     pub(crate) fn returned_to_default(&mut self) {
         self.observed = Observed::Default;
         self.observed_at = Some(Instant::now());
         self.assumed = Assumed::Default;
+        self.return_failures = 0;
+        self.isolation = Isolation::Open;
     }
 
+    /// A final activation refusal is an observation, not isolation: Smart may retry later.
     pub(crate) fn refused(&mut self, nrc: u8) {
         self.observed = Observed::Refused(nrc);
         self.observed_at = Some(Instant::now());
         self.assumed = Assumed::Default;
-        self.isolation = Isolation::Refused;
     }
 
     pub(crate) fn maintained(&mut self, at: Instant) {
@@ -167,9 +171,13 @@ impl SessionEntry {
         self.assumed = Assumed::Unconfirmed;
     }
 
-    pub(crate) fn isolate(&mut self, reason: Isolation) {
+    /// A close (`10 01`) without positive `50 01`. Two failed attempts isolate the target (ADR 0006 section 3).
+    pub(crate) fn return_failed(&mut self) {
         self.assumed = Assumed::Unconfirmed;
-        self.isolation = reason;
+        self.return_failures = self.return_failures.saturating_add(1);
+        if self.return_failures >= MAX_RETURN_ATTEMPTS {
+            self.isolation = Isolation::ReturnUnconfirmed;
+        }
     }
 }
 

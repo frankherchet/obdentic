@@ -1270,10 +1270,13 @@ fn req_040_4_smart_silent_did_resynchronises_and_discards_late_answer() {
     probe.arrive(&[&late]);
     assert!(smart(&mut core, crate::elm::UdsSessionCommand::Leave).is_ok());
     assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
-    assert_eq!(core.uds.targets[0].isolation, Isolation::Silent);
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
     let mark = probe.len();
     assert!(smart_read(&mut core, &definition).is_err());
-    assert!(probe.wires_since(mark).is_empty(), "isolated: no reads");
+    assert!(
+        probe.wires_since(mark).is_empty(),
+        "same DID not repeated in the late window"
+    );
 }
 
 // REQ-040.12: the manual and the Smart owner never hold sessions at the same time.
@@ -1548,7 +1551,12 @@ fn req_040_6_isolating_one_target_leaves_the_other_maintained() {
     smart_reg(&mut core, Enter).unwrap();
     smart_second(&mut core, Enter).unwrap();
     assert_eq!(core.uds.targets.len(), 2);
+    // Two unanswered closes (the same request is not repeated inside its 2 s window).
     probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    assert!(smart_reg(&mut core, Leave).is_err());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    std::thread::sleep(Duration::from_millis(2100));
     assert!(smart_reg(&mut core, Leave).is_err());
     assert_eq!(core.uds.targets[0].isolation, Isolation::ReturnUnconfirmed);
     assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
@@ -1563,6 +1571,64 @@ fn req_040_6_isolating_one_target_leaves_the_other_maintained() {
     smart_second(&mut core, TesterPresent).unwrap();
     assert_eq!(core.uds.targets[1].assumed, Assumed::Extended);
     assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+    // Only a confirmed 50 01 clears the isolation (a close is still allowed; the late window passes first).
+    std::thread::sleep(Duration::from_millis(2100));
+    smart_reg(&mut core, Leave).unwrap();
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    assert_eq!(core.uds.targets[0].observed, Observed::Default);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Default);
+}
+
+// REQ-040.6, REQ-040.4: an unconfirmed close is attempted at most twice, then the target is isolated; one
+// failed attempt does not isolate.
+#[test]
+fn req_040_6_one_unconfirmed_close_is_not_isolation() {
+    use crate::elm::UdsSessionCommand::{Enter, Leave};
+    let (mut core, probe) = engaged();
+    smart_reg(&mut core, Enter).unwrap();
+    probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    assert!(smart_reg(&mut core, Leave).is_err());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
+}
+
+// REQ-040.6: a final activation refusal is observed, never isolation; a manual refusal does not block Smart.
+#[test]
+fn req_040_6_refusal_does_not_isolate_and_does_not_block_smart() {
+    use crate::elm::UdsSessionCommand::Enter;
+    let (mut core, probe) = engaged();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["7E8 03 7F 10 22"]));
+    let manual = run(&mut core, "uds.enable", "");
+    assert_eq!(manual["data"]["active"], false, "{manual}");
+    assert_eq!(core.uds.targets[0].observed, Observed::Refused(0x22));
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    smart_reg(&mut core, Enter).unwrap();
+    assert_eq!(
+        core.uds.targets[0].owner,
+        crate::mobile::register::Owner::Smart
+    );
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Extended);
+    // And a Smart refusal does not isolate either.
+    let (mut other, probe) = engaged();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["7E8 03 7F 10 22"]));
+    assert!(smart_reg(&mut other, Enter).is_err());
+    assert_eq!(other.uds.targets[0].observed, Observed::Refused(0x22));
+    assert_eq!(other.uds.targets[0].isolation, Isolation::Open);
+}
+
+// REQ-040.4: a silent keepalive is local to the request: no isolation, and no repeat within the 2 s window.
+#[test]
+fn req_040_4_silent_keepalive_never_isolates() {
+    use crate::elm::UdsSessionCommand::{Enter, TesterPresent};
+    let (mut core, probe) = engaged();
+    smart_reg(&mut core, Enter).unwrap();
+    probe.script("3E80\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    smart_reg(&mut core, TesterPresent).unwrap();
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
+    let mark = probe.len();
+    assert!(smart_reg(&mut core, TesterPresent).is_err());
+    assert!(probe.wires_since(mark).is_empty());
+    assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
 }
 
 // REQ-040.6: shared uncertainty marks every entry unconfirmed and stops all traffic.
