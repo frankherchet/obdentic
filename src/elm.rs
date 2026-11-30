@@ -1137,8 +1137,14 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
     ) -> Result<ReadEvidence, SessionCommandError> {
-        self.uds_session_command_for(command, target, expected, UdsSessionOwner::Manual)
-            .await
+        self.uds_session_command_for(
+            command,
+            target,
+            expected,
+            UdsSessionOwner::Manual,
+            Instant::now(),
+        )
+        .await
     }
 
     pub(crate) async fn uds_session_command_for(
@@ -1147,6 +1153,7 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
         owner: UdsSessionOwner,
+        now: Instant,
     ) -> Result<ReadEvidence, SessionCommandError> {
         if self.transport_uncertain() {
             return Err(SessionCommandError {
@@ -1158,7 +1165,7 @@ where
         self.functional_dirty = true;
         let key = target_key(target, expected);
         if owner == UdsSessionOwner::Smart {
-            let now = Instant::now();
+            // The caller's clock, so a window is tested without waiting (REQ-040.4).
             self.unanswered
                 .retain(|(_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
             if self
@@ -1257,7 +1264,7 @@ where
             if owner == UdsSessionOwner::Smart {
                 self.resynchronise_session_target(target, expected).await?;
                 self.unanswered
-                    .push((target_key(target, expected), command, Instant::now()));
+                    .push((target_key(target, expected), command, now));
                 self.exchange.expect_late_answer(
                     expected.as_str(),
                     command.service(),
@@ -1315,7 +1322,7 @@ where
         if owner == UdsSessionOwner::Smart && final_response.is_none() {
             self.resynchronise_session_target(target, expected).await?;
             self.unanswered
-                .push((target_key(target, expected), command, Instant::now()));
+                .push((target_key(target, expected), command, now));
             self.exchange.expect_late_answer(
                 expected.as_str(),
                 command.service(),
@@ -1366,8 +1373,14 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
-        self.read_knowledge_for(definition, target, expected, UdsSessionOwner::Manual)
-            .await
+        self.read_knowledge_for(
+            definition,
+            target,
+            expected,
+            UdsSessionOwner::Manual,
+            Instant::now(),
+        )
+        .await
     }
 
     pub(crate) async fn read_knowledge_for(
@@ -1376,8 +1389,9 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
         owner: UdsSessionOwner,
+        now: Instant,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
-        self.read_did_once(definition.operation().did(), target, expected, owner)
+        self.read_did_once(definition.operation().did(), target, expected, owner, now)
             .await
     }
 
@@ -1390,6 +1404,7 @@ where
             request.target(),
             request.expected_responder(),
             UdsSessionOwner::Manual,
+            Instant::now(),
         )
         .await
     }
@@ -1400,6 +1415,7 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
         owner: UdsSessionOwner,
+        now: Instant,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
         self.ensure_safe().map_err(|error| ReadEvidenceError {
             error,
@@ -1408,7 +1424,7 @@ where
         self.functional_dirty = true;
         let key = target_key(target, expected);
         if owner == UdsSessionOwner::Smart {
-            let now = Instant::now();
+            // The caller's clock, so a window is tested without waiting (REQ-040.4).
             self.unanswered_dids
                 .retain(|(_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
             if self
@@ -1516,7 +1532,7 @@ where
                     observations: error.observations,
                 })?;
             self.unanswered_dids
-                .push((target_key(target, expected), did, Instant::now()));
+                .push((target_key(target, expected), did, now));
             self.exchange.expect_late_answer(
                 expected.as_str(),
                 0x22,

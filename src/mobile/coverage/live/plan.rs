@@ -206,6 +206,11 @@ pub(in crate::mobile) fn catalog_of(catalog: &Value, unsupported: &[String]) -> 
 }
 
 impl Live {
+    /// REQ-040.1: Smart sessions exist only while the user's Smart run (its planner) is running.
+    pub(in crate::mobile) fn smart_running(&self) -> bool {
+        self.planner.is_some()
+    }
+
     /// Builds the planner of the active run over the core's catalog. A second start replaces the
     /// first.
     pub(in crate::mobile) fn plan_start(

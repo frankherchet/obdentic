@@ -782,8 +782,8 @@ impl Sim {
 const KEY: &str = "air.charge_limit_overcharge";
 const SESSION_KEY: &str = "air.intercooler_outlet_temperature";
 const DID_READ: &str = "221356\r";
-const ATSH_ENGINE: &str = "ATSH 7E0\r";
-const ATCRA_ENGINE: &str = "ATCRA 7E8\r";
+pub(super) const ATSH_ENGINE: &str = "ATSH 7E0\r";
+pub(super) const ATCRA_ENGINE: &str = "ATCRA 7E8\r";
 const GOOD: &str = "7E8 05 62 13 56 00 64";
 const FULL_INIT: [&str; 9] = [
     "ATI\r", "AT@1\r", "ATZ\r", "ATE0\r", "ATL0\r", "ATS1\r", "ATH1\r", "ATSP0\r", "0100\r",
@@ -795,7 +795,7 @@ const VIN_FF: &str = "7E8 10 14 49 02 01 57 56 57";
 const VIN_CF1: &str = "7E8 21 5A 5A 5A 31 4B 5A 41";
 
 /// Initialized, inventoried (real action) and ECU-discovered (real action) core.
-fn engaged() -> (MobileCore<VirtualAdapter>, TraceProbe) {
+pub(super) fn engaged() -> (MobileCore<VirtualAdapter>, TraceProbe) {
     let (mut core, probe) = fixture();
     inventory_and_discover(&mut core);
     (core, probe)
@@ -1094,6 +1094,7 @@ fn req_040_4_smart_pending_then_positive_is_attributed() {
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ));
     assert!(result.is_ok(), "{result:?}");
 }
@@ -1111,6 +1112,7 @@ fn req_040_4_smart_silent_keepalive_resynchronises() {
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .unwrap();
     let mark = probe.len();
@@ -1120,6 +1122,7 @@ fn req_040_4_smart_silent_keepalive_resynchronises() {
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .unwrap();
     assert_eq!(
@@ -1140,6 +1143,7 @@ fn req_040_4_smart_silent_request_is_not_immediately_repeated() {
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .unwrap();
     core.runtime
@@ -1148,6 +1152,7 @@ fn req_040_4_smart_silent_request_is_not_immediately_repeated() {
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .unwrap();
     let mark = probe.len();
@@ -1156,6 +1161,7 @@ fn req_040_4_smart_silent_request_is_not_immediately_repeated() {
         &target,
         &responder,
         crate::elm::UdsSessionOwner::Smart,
+        Instant::now(),
     ));
     assert!(result.is_err());
     assert_eq!(probe.len(), mark);
@@ -1172,6 +1178,7 @@ fn smart(
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
 }
 
@@ -1199,6 +1206,7 @@ fn smart_read(
         definition,
         &target,
         &responder,
+        Instant::now(),
     ))
 }
 
@@ -1475,6 +1483,7 @@ fn req_040_4_smart_unclean_resynchronisation_is_uncertain() {
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .unwrap();
     probe.script(
@@ -1490,6 +1499,7 @@ fn req_040_4_smart_unclean_resynchronisation_is_uncertain() {
             &target,
             &responder,
             crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .unwrap_err();
     assert!(result.shared_uncertain);
@@ -1501,7 +1511,8 @@ fn req_040_4_smart_unclean_resynchronisation_is_uncertain() {
             crate::elm::UdsSessionCommand::Leave,
             &target,
             &responder,
-            crate::elm::UdsSessionOwner::Smart
+            crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .is_err());
     assert_eq!(probe.len(), mark);
@@ -1521,7 +1532,8 @@ fn req_040_6_smart_unclean_initial_setup_latches_stop() {
                 crate::elm::UdsSessionCommand::Enter,
                 &target,
                 &responder,
-                crate::elm::UdsSessionOwner::Smart
+                crate::elm::UdsSessionOwner::Smart,
+                Instant::now(),
             ))
             .unwrap_err()
             .shared_uncertain
@@ -1533,7 +1545,8 @@ fn req_040_6_smart_unclean_initial_setup_latches_stop() {
             crate::elm::UdsSessionCommand::Leave,
             &target,
             &responder,
-            crate::elm::UdsSessionOwner::Smart
+            crate::elm::UdsSessionOwner::Smart,
+            Instant::now(),
         ))
         .is_err());
     assert_eq!(probe.len(), mark);

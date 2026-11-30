@@ -1,12 +1,10 @@
 //! REQ-040.3/.6/.12: one entry per validated target, keyed by request address and responder. The manual
 //! Diagnose session and the Smart owner write the same entries; they never hold entries at the same time.
-// The Smart owner (`UdsSessionState::smart_*`) gets its caller with the scheduler of #395.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::{ops::Deref, time::Duration, time::Instant};
 
 /// More than this since the last activation or tester present makes an extended assumption unconfirmed.
-const ASSUMPTION_HORIZON: Duration = Duration::from_secs(4);
+pub(crate) const ASSUMPTION_HORIZON: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Owner {
@@ -29,6 +27,8 @@ pub(crate) enum Observed {
     Never,
     Default,
     Extended,
+    /// A session-only DID or tester present was answered as if the session had ended (ADR 0006 section 6).
+    NotExtended,
     Refused(u8),
 }
 
@@ -38,6 +38,7 @@ impl Observed {
             Self::Never => "never",
             Self::Default => "default",
             Self::Extended => "extended",
+            Self::NotExtended => "not_extended",
             Self::Refused(_) => "refused",
         }
     }
@@ -167,6 +168,21 @@ impl SessionEntry {
         self.maintained_at = Some(at);
     }
 
+    /// A positive answer of a session-only DID shows the extended session (ADR 0006 section 1). It renews
+    /// nothing: reads never keep a session alive (REQ-040.2).
+    pub(crate) fn observed_extended(&mut self, at: Instant) {
+        self.observed = Observed::Extended;
+        self.observed_at = Some(at);
+    }
+
+    /// Loss evidence (an NRC that only a default session gives): the session is observed ended and no longer
+    /// assumed, so it is re-verified by a new `10 03`.
+    pub(crate) fn session_lost(&mut self, at: Instant) {
+        self.observed = Observed::NotExtended;
+        self.observed_at = Some(at);
+        self.assumed = Assumed::Unconfirmed;
+    }
+
     pub(crate) fn unconfirmed(&mut self) {
         self.assumed = Assumed::Unconfirmed;
     }
@@ -195,6 +211,12 @@ impl Deref for Register {
 }
 
 impl Register {
+    pub(crate) fn entry(&self, target: &str, responder: &str) -> Option<&SessionEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.matches(target, responder))
+    }
+
     pub(crate) fn find_mut(&mut self, target: &str, responder: &str) -> Option<&mut SessionEntry> {
         self.entries
             .iter_mut()

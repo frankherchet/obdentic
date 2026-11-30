@@ -273,6 +273,22 @@ technical baseline of every safely readable signal; a goal is active only while 
 planner; Knowledge, profiles, presets, MCP calls and AI prompts cannot change them. The component
 presets (REQ-035) only say which signals belong to a goal.
 
+**Smart extended sessions (REQ-040, ADR 0006 sections 4 to 6, #395).** The mobile core holds the
+maintenance-first scheduler (`mobile/smart_scheduler.rs`, executor `mobile/smart_session.rs`). It has three
+closed actions: `smart.session.start` (only inside a running Smart run, never with a manual session),
+`smart.session.step` and `smart.session.stop`. A step takes the session signal keys the planner currently
+wants (`needed`: `key`, `priority`, `due_in_ms`) and whether the default-session first pass is done; the
+caller can name no address, service or DID. One step sends at most one request through the validated engine
+target (`10 03`, `10 01`, `3E 80` or a Knowledge `22` read), chosen in the order due maintenance (earliest
+deadline first, never earlier than 2 s after the target's last activation or tester present), close, activation,
+due read; it reports what was sent, the decoded value of a qualifying read, the retry and cool-down state, the
+capacity-limited targets, the session-restricted targets with their code and the wait until the next step.
+Retries follow the rate limit of ADR 0006 (2 s, 4 s, then a 60 s cool-down, no hard cap per drive; at most 3
+sessions within a 50 % maintenance budget). Other functional work, the end of the Smart run and `stop` close
+every assumed session with `10 01`; an uncertain link stops all traffic. The Android service does not call
+these actions yet: wiring, display and recording are the next slice (#396), so the app still stays in the
+default session during Smart analysis.
+
 A reading counts toward every goal context whose condition holds at its own time and always toward
 the baseline: the service writes one `coverage.fact` per context and a `coverage.context_end` when a
 goal's contiguous interval ends. Missing, stale (older than 10 s), rejected or unanswered readings

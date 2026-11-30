@@ -13,7 +13,7 @@ use crate::{
     topology::{AddressingContext, Protocol, RequestTarget},
 };
 
-const TESTER_PRESENT_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const TESTER_PRESENT_INTERVAL: Duration = Duration::from_secs(2);
 const EXTENDED_SESSION_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -205,7 +205,8 @@ impl UdsSessionState {
                 self.mark_indeterminate(error.error, error.observations)
             }
             Err(error) => {
-                if let Some(nrc) = expected_negative_session_response(
+                if let Some(nrc) = expected_negative_response(
+                    0x10,
                     &error.observations,
                     self.responder.as_ref().unwrap(),
                 ) {
@@ -362,7 +363,6 @@ impl UdsSessionState {
     }
     /// Smart-owner session command (REQ-040.4/.6): the session classifies the answer, the register records it
     /// per target. A target-local failure isolates only that entry; shared uncertainty marks every entry.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn smart_command<E: ElmExchange>(
         &mut self,
         session: &mut ElmSession<E>,
@@ -380,20 +380,20 @@ impl UdsSessionState {
             return Err(smart_refusal("the target is isolated".into()));
         }
         let result = session
-            .uds_session_command_for(command, target, responder, UdsSessionOwner::Smart)
+            .uds_session_command_for(command, target, responder, UdsSessionOwner::Smart, now)
             .await;
         self.record_smart(&key, command, responder, &result, now);
         result
     }
 
     /// Smart-owner Knowledge DID read; reads never renew a session (REQ-040.2).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn smart_read<E: ElmExchange>(
         &mut self,
         session: &mut ElmSession<E>,
         definition: &KnowledgeDefinition,
         target: &RequestTarget,
         responder: &ResponderIdentity,
+        now: Instant,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
         let refusal = |error: String| ReadEvidenceError {
             error,
@@ -408,7 +408,7 @@ impl UdsSessionState {
             return Err(refusal("the target is isolated".into()));
         }
         let result = session
-            .read_knowledge_for(definition, target, responder, UdsSessionOwner::Smart)
+            .read_knowledge_for(definition, target, responder, UdsSessionOwner::Smart, now)
             .await;
         if session.ensure_safe().is_err() {
             self.targets.mark_all_unconfirmed();
@@ -416,7 +416,6 @@ impl UdsSessionState {
         result
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn record_smart(
         &mut self,
         key: &(String, String),
@@ -449,7 +448,7 @@ impl UdsSessionState {
             (UdsSessionCommand::Enter, Err(error)) => {
                 // A final refusal is observed; a silent, busy or pending activation may still have entered the
                 // session, so it is only unconfirmed. Neither isolates.
-                match expected_negative_session_response(&error.observations, responder) {
+                match expected_negative_response(0x10, &error.observations, responder) {
                     Some(nrc) => entry.refused(nrc),
                     None => entry.unconfirmed(),
                 }
@@ -640,7 +639,6 @@ impl UdsSessionState {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn smart_key(
     target: &RequestTarget,
     responder: &ResponderIdentity,
@@ -655,7 +653,6 @@ fn smart_key(
     Ok((address.value().to_owned(), responder.as_str().to_owned()))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn smart_refusal(error: String) -> SessionCommandError {
     SessionCommandError {
         error,
@@ -664,9 +661,10 @@ fn smart_refusal(error: String) -> SessionCommandError {
     }
 }
 
-/// An unequivocal attributed manual activation refusal. Pending or busy
-/// evidence never proves that the manual activation failed.
-fn expected_negative_session_response(
+/// An unequivocal attributed final refusal of service `sid` from the expected responder. Pending or busy
+/// evidence never proves that a request failed.
+pub(super) fn expected_negative_response(
+    sid: u8,
     observations: &[ResponseObservation],
     expected: &ResponderIdentity,
 ) -> Option<u8> {
@@ -683,7 +681,9 @@ fn expected_negative_session_response(
             return None;
         }
         match response.payload.as_slice() {
-            [0x7F, 0x10, nrc] if !matches!(nrc, 0x21 | 0x78) && final_rejection.is_none() => {
+            [0x7F, service, nrc]
+                if *service == sid && !matches!(nrc, 0x21 | 0x78) && final_rejection.is_none() =>
+            {
                 final_rejection = Some(*nrc);
             }
             _ => return None,
@@ -692,7 +692,7 @@ fn expected_negative_session_response(
     final_rejection
 }
 
-fn authorize_candidate(
+pub(super) fn authorize_candidate(
     definition: &KnowledgeDefinition,
 ) -> Result<ExtendedSessionReadRequest, String> {
     let request =

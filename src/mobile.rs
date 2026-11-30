@@ -5,6 +5,8 @@ pub mod coverage;
 pub(crate) mod knowledge;
 pub(crate) mod register;
 pub mod report;
+mod smart_scheduler;
+mod smart_session;
 pub(crate) mod uds;
 
 use std::time::{Duration, Instant};
@@ -183,6 +185,8 @@ pub struct MobileCore<E> {
     coverage_parts: Vec<coverage::Part>,
     /// REQ-038.6: the live run ledger and the attached vehicle ledger (`coverage.live.*`).
     coverage_live: coverage::live::Live,
+    /// REQ-040: the maintenance-first scheduler of Smart's extended sessions; present only inside a Smart run.
+    smart_sessions: Option<smart_session::SmartSessions>,
 }
 
 impl<E: Exchange> MobileCore<E> {
@@ -203,6 +207,7 @@ impl<E: Exchange> MobileCore<E> {
             assistant: assistant::AssistantState::default(),
             coverage_parts: Vec::new(),
             coverage_live: coverage::live::Live::default(),
+            smart_sessions: None,
         })
     }
 
@@ -210,6 +215,8 @@ impl<E: Exchange> MobileCore<E> {
     /// attempted `uds.disable` and closed its link.
     pub fn on_disconnect(&mut self) {
         self.uds.on_disconnect();
+        // The link is gone: no tester present and no traffic afterwards (REQ-040.7).
+        self.smart_sessions = None;
         self.initialized = false;
         self.engine = None;
         self.vehicle_manufacturer = None;
@@ -221,6 +228,7 @@ impl<E: Exchange> MobileCore<E> {
     /// physical adapter connection.
     pub fn on_reconnect(&mut self) {
         self.uds.on_reconnect();
+        self.smart_sessions = None;
         self.uds_error = None;
         self.initialized = false;
         self.engine = None;
@@ -248,11 +256,14 @@ impl<E: Exchange> MobileCore<E> {
     pub fn execute(&mut self, action: &str, argument: &str) -> String {
         self.failure_evidence.clear();
         let uds_active_before = self.uds.is_active();
+        // REQ-040.7: starting other functional work ends Smart's sessions before it runs.
+        let smart_ended = self.end_smart_for(action);
         let mut result = self.dispatch(action, argument);
         let offline_action = action.starts_with("replay.")
             || action.starts_with("assistant.")
             || action.starts_with("coverage.")
             || action.starts_with("smart.plan.")
+            || action.starts_with("smart.session.")
             || matches!(action, "vin.describe" | "catalog");
         if result.is_err() && self.uds.is_active() && !offline_action {
             let cleanup = self.disable_uds_outcome();
@@ -276,6 +287,9 @@ impl<E: Exchange> MobileCore<E> {
             }
         };
         envelope["uds"] = self.uds_snapshot();
+        if let Some(ended) = smart_ended {
+            envelope["smart_session"] = ended;
+        }
         // REQ-040.6: typed signal that the platform must close the link and reconnect with full initialisation.
         if self
             .session
@@ -314,6 +328,9 @@ impl<E: Exchange> MobileCore<E> {
         }
         if action.starts_with("smart.plan.") {
             return self.coverage_live.plan_act(action, argument);
+        }
+        if let Some(session_action) = action.strip_prefix("smart.session.") {
+            return self.smart_session_action(session_action, argument);
         }
         if action == "coverage.run" {
             return coverage::run_data(argument);
