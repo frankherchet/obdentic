@@ -2,7 +2,7 @@ use crate::{
     topology::{AddressingContext, Protocol, RequestTarget},
     ReadRequest,
 };
-use std::{fmt, future::Future, time::Duration};
+use std::{fmt, future::Future, time::{Duration, Instant}};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MODE03_COMMAND: &str = "03\r";
@@ -795,6 +795,13 @@ pub(crate) struct ReadEvidenceError {
 }
 
 #[derive(Debug)]
+pub(crate) struct SessionCommandError {
+    pub(crate) error: String,
+    pub(crate) observations: Vec<ResponseObservation>,
+    pub(crate) shared_uncertain: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct EcuIdentificationReadEvidence {
     pub(crate) responses: DiagnosticResponses,
     pub(crate) observations: Vec<ResponseObservation>,
@@ -816,6 +823,8 @@ pub(crate) struct ElmSession<E> {
     /// targeted read, so consecutive reads of one target skip the setup
     /// (#231). `None` whenever the adapter's headers are unknown or functional.
     configured_target: Option<TargetKey>,
+    unanswered: Vec<(TargetKey, UdsSessionCommand, Instant)>,
+    shared_unsafe: bool,
 }
 
 /// Header and response filter of a configured target.
@@ -829,6 +838,12 @@ pub(crate) enum UdsSessionCommand {
     TesterPresent,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UdsSessionOwner {
+    Manual,
+    Smart,
+}
+
 impl<E> ElmSession<E>
 where
     E: ElmExchange,
@@ -839,6 +854,8 @@ where
             supported: PidSupport::default(),
             functional_dirty: false,
             configured_target: None,
+            unanswered: Vec::new(),
+            shared_unsafe: false,
         }
     }
 
@@ -930,6 +947,12 @@ where
         &mut self,
         request: &TargetedReadRequest,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
+        if self.shared_unsafe {
+            return Err(ReadEvidenceError {
+                error: "shared transport is uncertain; reconnect required".into(),
+                observations: Vec::new(),
+            });
+        }
         self.functional_dirty = true;
         read_elm_targeted_with_evidence(&mut self.exchange, &mut self.configured_target, request)
             .await
@@ -1049,17 +1072,51 @@ where
         command: UdsSessionCommand,
         target: &RequestTarget,
         expected: &ResponderIdentity,
-    ) -> Result<ReadEvidence, ReadEvidenceError> {
+    ) -> Result<ReadEvidence, SessionCommandError> {
+        self.uds_session_command_for(command, target, expected, UdsSessionOwner::Manual).await
+    }
+
+    pub(crate) async fn uds_session_command_for(
+        &mut self,
+        command: UdsSessionCommand,
+        target: &RequestTarget,
+        expected: &ResponderIdentity,
+        owner: UdsSessionOwner,
+    ) -> Result<ReadEvidence, SessionCommandError> {
+        if self.shared_unsafe {
+            return Err(SessionCommandError {
+                error: "shared transport is uncertain; reconnect required".into(),
+                observations: Vec::new(),
+                shared_uncertain: true,
+            });
+        }
         self.functional_dirty = true;
         let key = target_key(target, expected);
+        if owner == UdsSessionOwner::Smart {
+            let now = Instant::now();
+            self.unanswered.retain(|(_, _, at)| {
+                now.saturating_duration_since(*at) < Duration::from_secs(2)
+            });
+            if self.unanswered.iter().any(|(target, previous, _)| {
+                target == &key && *previous == command
+            }) {
+                return Err(SessionCommandError {
+                    error: "request is inside the late-response window".into(),
+                    observations: Vec::new(),
+                    shared_uncertain: false,
+                });
+            }
+        }
         if self.configured_target.as_ref() != Some(&key) {
             self.configured_target = None;
-            configure_target(&mut self.exchange, target, expected)
-                .await
-                .map_err(|error| ReadEvidenceError {
+            if let Err(error) = configure_target(&mut self.exchange, target, expected).await {
+                self.shared_unsafe = owner == UdsSessionOwner::Smart;
+                return Err(SessionCommandError {
                     error,
                     observations: Vec::new(),
-                })?;
+                    shared_uncertain: true,
+                });
+            }
             self.configured_target = Some(key);
         }
         let (wire, positive) = match command {
@@ -1073,45 +1130,127 @@ where
             .await
             .map_err(|error| {
                 self.configured_target = None;
-                ReadEvidenceError {
+                self.shared_unsafe = owner == UdsSessionOwner::Smart;
+                SessionCommandError {
                     error: error.to_string(),
                     observations: Vec::new(),
+                    shared_uncertain: true,
                 }
             })?;
         let responses = normalize_isotp_responses(&response, wire.trim(), "UDS session", false)
-            .map_err(|error| ReadEvidenceError {
-                error,
-                observations: Vec::new(),
+            .map_err(|error| {
+                self.shared_unsafe = owner == UdsSessionOwner::Smart;
+                SessionCommandError {
+                    error,
+                    observations: Vec::new(),
+                    shared_uncertain: true,
+                }
             })?;
-        // 3E 80 suppresses a positive reply; only an explicit adapter NO DATA is accepted.
-        if command == UdsSessionCommand::TesterPresent
-            && responses.is_empty()
-            && response
-                .split(['\r', '\n', '>'])
-                .map(str::trim)
-                .any(|line| line == "NO DATA")
-        {
+        let mut lines = response
+            .split(['\r', '\n', '>'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        let silent = lines.next().is_some_and(|line| line == "NO DATA")
+            && lines.next().is_none();
+        if command == UdsSessionCommand::TesterPresent && silent {
+            if owner == UdsSessionOwner::Smart {
+                self.resynchronise_session_target(target, expected).await?;
+                self.unanswered.push((target_key(target, expected), command, Instant::now()));
+            }
             return Ok(ReadEvidence {
                 payload: Vec::new(),
                 observations: vec![responses.observation(None)],
             });
         }
-        match targeted_payload(&responses, expected) {
-            Ok(payload) if payload.starts_with(&positive) => Ok(ReadEvidence {
-                payload,
+        if !silent && !responses.errors().is_empty() {
+            self.configured_target = None;
+            self.shared_unsafe = owner == UdsSessionOwner::Smart;
+            let error = "uncertain UDS session response".to_owned();
+            return Err(SessionCommandError {
+                observations: vec![responses.observation_for_target(expected, Some(error.clone()))],
+                error,
+                shared_uncertain: true,
+            });
+        }
+        if owner != UdsSessionOwner::Smart && command == UdsSessionCommand::Enter
+            && responses.as_slice().iter().any(|item| item.payload.as_slice() == [0x7F, 0x10, 0x78])
+            && responses.as_slice().len() > 1
+        {
+            let error = "manual activation response is not definitive".to_owned();
+            return Err(SessionCommandError {
+                observations: vec![responses.observation_for_target(expected, Some(error.clone()))],
+                error,
+                shared_uncertain: false,
+            });
+        }
+        let sid = if command == UdsSessionCommand::TesterPresent { 0x3E } else { 0x10 };
+        let mut final_response = None;
+        let mut uncertain = false;
+        for item in responses.as_slice() {
+            if item.responder.as_ref() != Some(expected) {
+                uncertain = true;
+                break;
+            }
+            if item.payload.as_slice() == [0x7F, sid, 0x78] && final_response.is_none() {
+                continue;
+            }
+            let valid = (command != UdsSessionCommand::TesterPresent
+                && item.payload.starts_with(&positive))
+                || matches!(item.payload.as_slice(), [0x7F, service, _] if *service == sid);
+            if !valid || final_response.replace(&item.payload).is_some() {
+                uncertain = true;
+                break;
+            }
+        }
+        if uncertain || (final_response.is_none() && responses.is_empty() && !silent) {
+            self.configured_target = None;
+            self.shared_unsafe = owner == UdsSessionOwner::Smart;
+            let error = "uncertain UDS session response association".to_owned();
+            return Err(SessionCommandError {
+                observations: vec![responses.observation_for_target(expected, Some(error.clone()))],
+                error,
+                shared_uncertain: true,
+            });
+        }
+        if owner == UdsSessionOwner::Smart && final_response.is_none() {
+            self.resynchronise_session_target(target, expected).await?;
+            self.unanswered.push((target_key(target, expected), command, Instant::now()));
+        }
+        match final_response {
+            Some(payload) if payload.starts_with(&positive) => Ok(ReadEvidence {
+                payload: payload.clone(),
                 observations: vec![responses.observation_for_target(expected, None)],
             }),
-            result => {
-                let error = match result {
-                    Ok(payload) => format!("UDS session rejected: {}", crate::hex(&payload)),
-                    Err(error) => error,
-                };
-                Err(ReadEvidenceError {
+            answer => {
+                let error = answer.map_or_else(
+                    || "UDS session unanswered".to_owned(),
+                    |payload| format!("UDS session rejected: {}", crate::hex(payload)),
+                );
+                Err(SessionCommandError {
                     error: error.clone(),
                     observations: vec![responses.observation_for_target(expected, Some(error))],
+                    shared_uncertain: false,
                 })
             }
         }
+    }
+
+    async fn resynchronise_session_target(
+        &mut self,
+        target: &RequestTarget,
+        expected: &ResponderIdentity,
+    ) -> Result<(), SessionCommandError> {
+        self.configured_target = None;
+        if let Err(error) = configure_target(&mut self.exchange, target, expected).await {
+            self.shared_unsafe = true;
+            return Err(SessionCommandError {
+                error,
+                observations: Vec::new(),
+                shared_uncertain: true,
+            });
+        }
+        self.configured_target = Some(target_key(target, expected));
+        Ok(())
     }
 
     /// One Knowledge-listed DID read, without retries or session escalation.

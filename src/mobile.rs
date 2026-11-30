@@ -969,6 +969,15 @@ impl<E: Exchange> MobileCore<E> {
             "active":outcome.active,
             "target":outcome.target,
             "responder":outcome.responder,
+            "targets":self.uds.targets.iter().map(|entry| json!({
+                "target":entry.target,
+                "responder":entry.responder,
+                "observed":entry.observed,
+                "nrc":entry.nrc,
+                "observed_age_ms":entry.observed_at.map(|at| Instant::now().saturating_duration_since(at).as_millis()),
+                "assumed":entry.assumed_at(Instant::now()),
+                "maintained_age_ms":entry.maintained_at.map(|at| Instant::now().saturating_duration_since(at).as_millis())
+            })).collect::<Vec<_>>(),
             "signals":outcome.signals,
             "observations":response_observations_json(&outcome.observations),
             "error":self.uds_error,

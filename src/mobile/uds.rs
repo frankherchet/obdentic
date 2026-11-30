@@ -32,6 +32,31 @@ impl UdsSessionStatus {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SessionEntry {
+    pub(crate) target: String,
+    pub(crate) responder: String,
+    pub(crate) observed: &'static str,
+    pub(crate) observed_at: Option<Instant>,
+    pub(crate) nrc: Option<u8>,
+    pub(crate) assumed: &'static str,
+    pub(crate) maintained_at: Option<Instant>,
+}
+
+impl SessionEntry {
+    pub(crate) fn assumed_at(&self, now: Instant) -> &'static str {
+        if self.assumed == "extended"
+            && self.maintained_at.is_some_and(|at| {
+                now.saturating_duration_since(at) > Duration::from_secs(4)
+            })
+        {
+            "unconfirmed"
+        } else {
+            self.assumed
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct UdsSessionState {
     status: UdsSessionStatus,
@@ -41,6 +66,7 @@ pub(crate) struct UdsSessionState {
     candidate_ids: Vec<String>,
     activated_at: Option<Instant>,
     last_tester_present: Option<Instant>,
+    pub(crate) targets: Vec<SessionEntry>,
 }
 
 pub(crate) struct UdsSessionOutcome {
@@ -164,6 +190,19 @@ impl UdsSessionState {
         self.responder = Some(responder);
         self.authorization = Some(authorization);
         self.candidate_ids = candidate_ids;
+        if self.current_entry_mut().is_none() {
+            self.targets.push(SessionEntry {
+                target: self.target.as_ref().and_then(RequestTarget::address).unwrap().value().to_owned(),
+                responder: self.responder.as_ref().unwrap().as_str().to_owned(),
+                observed: "never",
+                observed_at: None,
+                nrc: None,
+                assumed: "unconfirmed",
+                maintained_at: None,
+            });
+        } else if let Some(entry) = self.current_entry_mut() {
+            entry.assumed = "unconfirmed";
+        }
 
         match session
             .uds_session_command(
@@ -177,6 +216,12 @@ impl UdsSessionState {
                 self.status = UdsSessionStatus::Active;
                 self.activated_at = Some(now);
                 self.last_tester_present = Some(now);
+                let entry = self.current_entry_mut().unwrap();
+                entry.observed = "extended";
+                entry.nrc = None;
+                entry.observed_at = Some(Instant::now());
+                entry.assumed = "extended";
+                entry.maintained_at = Some(now);
                 self.outcome(evidence.observations, None)
             }
             Ok(evidence) => {
@@ -187,11 +232,19 @@ impl UdsSessionState {
                 )
                 .await
             }
+            Err(error) if error.shared_uncertain => {
+                self.mark_indeterminate(error.error, error.observations)
+            }
             Err(error) => {
-                if has_expected_negative_session_response(
+                if let Some(nrc) = expected_negative_session_response(
                     &error.observations,
                     self.responder.as_ref().unwrap(),
                 ) {
+                    let entry = self.current_entry_mut().unwrap();
+                    entry.observed = "refused";
+                    entry.observed_at = Some(Instant::now());
+                    entry.nrc = Some(nrc);
+                    entry.assumed = "default";
                     self.mark_inactive();
                     self.outcome(error.observations, Some(error.error))
                 } else {
@@ -249,7 +302,13 @@ impl UdsSessionState {
         {
             Ok(evidence) => {
                 self.last_tester_present = Some(now);
+                if let Some(entry) = self.current_entry_mut() {
+                    entry.maintained_at = Some(now);
+                }
                 self.outcome(evidence.observations, None)
+            }
+            Err(error) if error.shared_uncertain => {
+                self.mark_indeterminate(error.error, error.observations)
             }
             Err(error) => {
                 self.cleanup_after_error(session, error.error, error.observations)
@@ -340,6 +399,9 @@ impl UdsSessionState {
     }
 
     pub(crate) fn on_disconnect(&mut self) {
+        for entry in &mut self.targets {
+            entry.assumed = "unconfirmed";
+        }
         if self.is_active() {
             self.status = UdsSessionStatus::Indeterminate;
             self.candidate_ids.clear();
@@ -366,6 +428,7 @@ impl UdsSessionState {
             .await
         {
             Ok(evidence) if evidence.payload.starts_with(&[0x50, 0x01]) => {
+                self.observe_default();
                 self.mark_inactive();
                 self.outcome(evidence.observations, None)
             }
@@ -398,6 +461,7 @@ impl UdsSessionState {
             .await
         {
             Ok(evidence) if evidence.payload.starts_with(&[0x50, 0x01]) => {
+                self.observe_default();
                 observations.extend(evidence.observations);
                 self.mark_inactive();
                 self.outcome(observations, Some(error))
@@ -436,6 +500,24 @@ impl UdsSessionState {
             .map_err(|error| error.to_string())
     }
 
+    fn current_entry_mut(&mut self) -> Option<&mut SessionEntry> {
+        let target = self.target.as_ref().and_then(RequestTarget::address);
+        let responder = self.responder.as_ref().map(ResponderIdentity::as_str);
+        self.targets.iter_mut().find(|entry| {
+            target.is_some_and(|target| entry.target == target.value())
+                && responder == Some(entry.responder.as_str())
+        })
+    }
+
+    fn observe_default(&mut self) {
+        if let Some(entry) = self.current_entry_mut() {
+            entry.observed = "default";
+            entry.observed_at = Some(Instant::now());
+            entry.nrc = None;
+            entry.assumed = "default";
+        }
+    }
+
     fn mark_inactive(&mut self) {
         self.status = UdsSessionStatus::Inactive;
         self.authorization = None;
@@ -450,6 +532,9 @@ impl UdsSessionState {
         observations: Vec<ResponseObservation>,
     ) -> UdsSessionOutcome {
         self.status = UdsSessionStatus::Indeterminate;
+        for entry in &mut self.targets {
+            entry.assumed = "unconfirmed";
+        }
         self.authorization = None;
         self.candidate_ids.clear();
         self.activated_at = None;
@@ -497,38 +582,28 @@ impl UdsSessionState {
     }
 }
 
-/// True only when the expected responder gave one unequivocal, final negative
-/// response to the session request (`7F 10 <NRC>`, NRC not busyRepeatRequest
-/// 0x21 or responsePending 0x78). Pending, busy, mixed, conflicting, empty or
-/// foreign-responder evidence is not definitive: the ECU may still have
-/// entered the extended session, so the caller must attempt to return to the
-/// default session and fail closed if that is unconfirmed (#291, #310).
-fn has_expected_negative_session_response(
+
+/// An unequivocal attributed manual activation refusal. Pending or busy
+/// evidence never proves that the manual activation failed.
+fn expected_negative_session_response(
     observations: &[ResponseObservation],
     expected: &ResponderIdentity,
-) -> bool {
-    let mut final_rejection: Option<&[u8]> = None;
-    for response in observations
-        .iter()
-        .flat_map(|observation| &observation.responses)
-    {
-        let from_expected = response
-            .responder
-            .as_deref()
-            .is_some_and(|responder| responder.eq_ignore_ascii_case(expected.as_str()));
-        let is_final_nrc = matches!(
-            response.payload.as_slice(),
-            [0x7F, 0x10, nrc] if !matches!(nrc, 0x21 | 0x78)
-        );
-        if !from_expected
-            || !is_final_nrc
-            || final_rejection.is_some_and(|first| first != response.payload.as_slice())
-        {
-            return false;
+) -> Option<u8> {
+    let mut final_rejection = None;
+    for response in observations.iter().flat_map(|observation| &observation.responses) {
+        if !response.responder.as_deref().is_some_and(|responder| {
+            responder.eq_ignore_ascii_case(expected.as_str())
+        }) {
+            return None;
         }
-        final_rejection = Some(response.payload.as_slice());
+        match response.payload.as_slice() {
+            [0x7F, 0x10, nrc] if !matches!(nrc, 0x21 | 0x78) && final_rejection.is_none() => {
+                final_rejection = Some(*nrc);
+            }
+            _ => return None,
+        }
     }
-    final_rejection.is_some()
+    final_rejection
 }
 
 fn authorize_candidate(
