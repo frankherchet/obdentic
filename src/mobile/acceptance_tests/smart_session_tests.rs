@@ -676,7 +676,7 @@ fn req_040_5_transient_refusal_codes_are_22_37_92_93() {
         refuse_activation(&d.probe, code, 2);
         let events = d.pump(2_100, &engine_now);
         assert_eq!(
-            times(&events, "7E0:1003")[..2],
+            times(&events, "7E0:1003"),
             [0, 2_000],
             "NRC {code:02X}"
         );
@@ -797,8 +797,8 @@ fn req_040_5_unconfirmed_nrc_21_is_cleaned_up_not_refused() {
     refuse_activation(&d.probe, 0x21, 1);
     let events = d.pump(2_100, &engine_held);
     assert_eq!(
-        sequence(&events)[..3],
-        pairs(&[(0, "7E0:1003"), (0, "7E0:1001"), (2_000, "7E0:1003")])[..]
+        sequence(&events),
+        pairs(&[(0, "7E0:1003"), (0, "7E0:1001"), (2_000, "7E0:1003")])
     );
     assert!(!matches!(d.entry(0).observed, Observed::Refused(_)));
 }
@@ -811,8 +811,8 @@ fn req_040_5_unconfirmed_pending_activation_is_cleaned_up() {
         .script("1003\r", Some("7E0"), Behavior::reply(&["7E8 03 7F 10 78"]));
     let events = d.pump(2_100, &engine_held);
     assert_eq!(
-        sequence(&events)[..2],
-        pairs(&[(0, "7E0:1003"), (0, "7E0:1001")])[..]
+        sequence(&events),
+        pairs(&[(0, "7E0:1003"), (0, "7E0:1001"), (2_000, "7E0:1003")])
     );
 }
 
@@ -1027,8 +1027,8 @@ fn req_040_5_keepalive_loss_evidence_reactivates_with_backoff() {
     );
     let events = d.pump(5_000, &engine_held);
     assert_eq!(
-        sequence(&events)[..3],
-        pairs(&[(0, "7E0:1003"), (2_000, "7E0:3E80"), (4_000, "7E0:1003")])[..]
+        sequence(&events),
+        pairs(&[(0, "7E0:1003"), (2_000, "7E0:3E80"), (4_000, "7E0:1003")])
     );
     assert_eq!(times(&events, "7E0:1001"), Vec::<u64>::new());
 }
@@ -1042,10 +1042,10 @@ fn req_040_5_correction_4_a_successful_activation_does_not_reset_the_sequence() 
         d.probe
             .script(A, Some("7E0"), Behavior::reply(&[&negative(0x22, 0x7F)]));
     }
-    let events = d.pump(140_000, &engine_now);
+    let events = d.pump(137_000, &engine_now);
     let activations = times(&events, "7E0:1003");
     assert_eq!(
-        activations[..8],
+        activations,
         [0, 2_000, 6_000, 66_000, 68_000, 72_000, 132_000, 134_000],
         "{activations:?}"
     );
@@ -1066,7 +1066,7 @@ fn req_040_5_correction_4_default_session_reads_do_not_reset_the_sequence() {
         assert_eq!(read["ok"], true, "{read}");
     });
     assert_eq!(
-        times(&events, "7E0:1003")[..6],
+        times(&events, "7E0:1003"),
         [0, 2_000, 6_000, 66_000, 68_000, 72_000]
     );
 }
@@ -1090,7 +1090,7 @@ fn req_040_5_correction_4_a_qualifying_read_resets_the_sequence() {
     // Reads 3 and 4 qualify at 6000 and 6400; read 5 (7F) loses the session at 6800, which is re-activated at
     // once; read 6 (7F) is unqualified: 2 s backoff, not 4 s and not 60 s.
     assert_eq!(
-        times(&events, "7E0:1003")[..5],
+        times(&events, "7E0:1003"),
         [0, 2_000, 6_000, 6_800, 9_200]
     );
 }
@@ -1323,7 +1323,7 @@ fn req_040_7_user_stop_returns_every_assumed_session_then_sends_nothing() {
         2,
         "{stopped}"
     );
-    assert_eq!(d.requests()[..2], ["7E0:1001", "7E1:1001"]);
+    assert_eq!(d.requests(), ["7E0:1001", "7E1:1001"]);
     assert_eq!(d.entry(0).assumed, Assumed::Default);
     assert_eq!(d.entry(1).assumed, Assumed::Default);
     assert_eq!(d.entry(0).observed, Observed::Default);
