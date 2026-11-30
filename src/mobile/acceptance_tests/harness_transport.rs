@@ -1291,6 +1291,46 @@ fn req_040_12_smart_cannot_claim_while_the_manual_session_is_active() {
     );
 }
 
+// REQ-040.6: a confirmed Smart close (positive 50 01) records the default session for that target.
+#[test]
+fn req_040_6_smart_close_records_the_default_session() {
+    use crate::elm::UdsSessionCommand::{Enter, Leave};
+    let (mut core, _probe) = engaged();
+    smart_reg(&mut core, Enter).unwrap();
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Extended);
+    smart_reg(&mut core, Leave).unwrap();
+    assert_eq!(core.uds.targets[0].observed, Observed::Default);
+    assert_eq!(core.uds.targets[0].assumed, Assumed::Default);
+}
+
+// REQ-040.6: reconnect is a new core on a new connection; it clears the stop-all latch and sends again after
+// full initialisation.
+#[test]
+fn req_040_6_a_new_connection_clears_the_stop_and_initialises_fully() {
+    let (mut core, probe) = engaged();
+    probe.script(ATSH_ENGINE, None, Behavior::reply(&["OK", "unexpected"]));
+    assert!(
+        smart_reg(&mut core, crate::elm::UdsSessionCommand::Enter)
+            .unwrap_err()
+            .shared_uncertain
+    );
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    drop(core);
+    probe.reconnect(false);
+    let mut fresh = MobileCore::new(VirtualAdapter {
+        sim: probe.sim.clone(),
+        gauge: probe.gauge.clone(),
+    })
+    .unwrap();
+    let mark = probe.len();
+    establish(&mut fresh);
+    assert_eq!(probe.wires_since(mark)[..FULL_INIT.len()], FULL_INIT);
+    assert!(fresh.session.as_ref().unwrap().ensure_safe().is_ok());
+    let mark = probe.len();
+    smart_reg(&mut fresh, crate::elm::UdsSessionCommand::Enter).unwrap();
+    assert!(probe.wires_since(mark).contains(&"1003\r".to_owned()));
+}
+
 fn late_link() -> (PlatformExchange<VirtualAdapter>, TraceProbe) {
     let (adapter, probe) = adapter_only();
     probe.buffer_unsolicited();
