@@ -21,6 +21,8 @@ final class BleTransport implements ObdService.Link {
     private boolean ready, closed, writeDone;
     private String failure;
     private final StringBuilder received = new StringBuilder();
+    /** REQ-040.4: frames that arrived while no request was waiting; the core classifies them before the next send. */
+    private final StringBuilder unsolicited = new StringBuilder();
     private boolean waiting;
     BleTransport(Log log) { this.log = log; thread.start(); }
     void connect(Context context, BluetoothDevice device) throws Exception {
@@ -42,6 +44,17 @@ final class BleTransport implements ObdService.Link {
             lock.wait(left);
         }
     }
+    @Override
+    public String tryExchange(String command, long timeoutMs) throws Exception {
+        synchronized (lock) {
+            if (unsolicited.length() > 0) {
+                String frames = unsolicited.toString();
+                unsolicited.setLength(0);
+                return "U" + frames;
+            }
+            return "R" + exchange(command, timeoutMs);
+        }
+    }
     @SuppressWarnings("deprecation")
     public String exchange(String command, long timeoutMs) throws Exception {
         synchronized (lock) {
@@ -61,7 +74,9 @@ final class BleTransport implements ObdService.Link {
                     await(() -> writeDone, Math.max(1, until - SystemClock.elapsedRealtime()), "BLE write timed out");
                 }
                 await(() -> received.indexOf(">") >= 0, Math.max(1, until - SystemClock.elapsedRealtime()), "Adapter response timed out");
-                return received.substring(0, received.indexOf(">") + 1);
+                int end = received.indexOf(">") + 1;
+                buffer(received.substring(end));
+                return received.substring(0, end);
             } catch (SecurityException e) {
                 failure = "Bluetooth permission missing"; close(); throw new IOException(failure,e);
             } catch (Exception e) {
@@ -119,11 +134,18 @@ final class BleTransport implements ObdService.Link {
         String text = new String(bytes, StandardCharsets.US_ASCII);
         log.line("RX", text);
         synchronized (lock) {
-            if (!waiting || closed) return;
-            if (received.length() + text.length() > 8192) failure = "Adapter response exceeds 8 KiB limit";
+            if (closed) return;
+            if (!waiting) buffer(text);
+            else if (received.length() + text.length() > 8192) failure = "Adapter response exceeds 8 KiB limit";
             else received.append(text);
             lock.notifyAll();
         }
+    }
+    /** Keeps frames outside a request for the core; whitespace carries no frame. Holds {@code lock}. */
+    private void buffer(String text) {
+        if (text.trim().isEmpty()) return;
+        if (unsolicited.length() + text.length() > 8192) failure = "Unsolicited adapter frames exceed 8 KiB limit";
+        else unsolicited.append(text);
     }
     public boolean isOpen() { synchronized(lock) { return ready && !closed && failure == null; } }
     public void close() {

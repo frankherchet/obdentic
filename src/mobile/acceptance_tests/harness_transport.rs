@@ -9,13 +9,15 @@
 //! Limits (stated, not hidden):
 //! * The virtual clock drives the adapter model (reply latency, timeouts, ECU S3 timer). `MobileCore` itself
 //!   still uses `std::time::Instant` for keepalive/expiry and `SystemTime` for result timestamps.
-//! * Draining stale notification bytes before a write is the platform transport's job (Kotlin GATT layer), not
-//!   the Rust seam's. The hostile default here keeps late bytes until the next request, so these scenarios prove
-//!   what the Rust layer does when the platform hands it such bytes; they do not test the Java framing.
+//! * Late bytes: the hostile default keeps them and prefixes them to the next diagnostic reply, proving what the
+//!   Rust layer does when handed such bytes. `TraceProbe::buffer_unsolicited` instead models the production link
+//!   (`BleTransport`), which buffers them and returns them from `try_exchange` without sending (REQ-040.4); the
+//!   Java framing itself is covered by the Android acceptance run, not here.
 #![allow(dead_code)] // The pub(super) API is for the parent acceptance tests.
 
 use super::*;
-use crate::mobile::execute_nonblocking;
+use crate::elm::ElmExchange;
+use crate::mobile::{execute_nonblocking, Exchanged, PlatformExchange};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 const S3_MS: u64 = 5_000;
@@ -127,6 +129,21 @@ impl TraceProbe {
     /// Idle virtual time (no sleeping).
     pub(super) fn advance_ms(&self, ms: u64) {
         self.sim.lock().unwrap().now += ms;
+    }
+
+    /// REQ-040.4: model the production platform link (`BleTransport`), which buffers frames that arrive outside
+    /// a request and returns them from `try_exchange` without sending, instead of the hostile default that
+    /// prefixes them to the next reply.
+    pub(super) fn buffer_unsolicited(&self) {
+        self.sim.lock().unwrap().buffered = true;
+    }
+
+    /// Adapter lines that arrive while no request is outstanding.
+    pub(super) fn arrive(&self, lines: &[&str]) {
+        let mut sim = self.sim.lock().unwrap();
+        sim.stale
+            .extend(lines.iter().map(|line| (*line).to_owned()));
+        sim.stale_any = true;
     }
 
     /// The next request with this exact wire (and, when given, this selected request header) is answered by
@@ -261,6 +278,18 @@ impl Exchange for VirtualAdapter {
         }
         let timeout_ms = timeout.as_millis() as u64;
         self.sim.lock().unwrap().handle(command, timeout_ms)
+    }
+
+    fn try_exchange(&mut self, command: &str, timeout: Duration) -> Result<Exchanged, String> {
+        {
+            let mut sim = self.sim.lock().unwrap();
+            if sim.buffered && !sim.stale.is_empty() {
+                let frames = std::mem::take(&mut sim.stale);
+                sim.stale_any = false;
+                return Ok(Exchanged::Unsolicited(format!("{}\r>", frames.join("\r"))));
+            }
+        }
+        self.exchange(command, timeout).map(Exchanged::Response)
     }
 }
 
@@ -510,6 +539,8 @@ struct Sim {
     stale_any: bool,
     orphan: Vec<String>,
     link_up: bool,
+    /// The platform buffers frames outside a request instead of prefixing them (see `buffer_unsolicited`).
+    buffered: bool,
     // adapter state, reset by ATZ / a new connection
     echo: bool,
     headers: bool,
@@ -533,6 +564,7 @@ impl Sim {
             stale_any: false,
             orphan: Vec::new(),
             link_up: true,
+            buffered: false,
             echo: true,
             headers: false,
             spaces: true,
@@ -1109,6 +1141,99 @@ fn req_040_4_smart_silent_request_is_not_immediately_repeated() {
     ));
     assert!(result.is_err());
     assert_eq!(probe.len(), mark);
+}
+
+fn smart(
+    core: &mut MobileCore<VirtualAdapter>,
+    command: crate::elm::UdsSessionCommand,
+) -> Result<crate::elm::ReadEvidence, crate::elm::SessionCommandError> {
+    let (target, responder) = core.engine_target().unwrap();
+    core.runtime
+        .block_on(core.session.as_mut().unwrap().uds_session_command_for(
+            command,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+}
+
+fn late_link() -> (PlatformExchange<VirtualAdapter>, TraceProbe) {
+    let (adapter, probe) = adapter_only();
+    probe.buffer_unsolicited();
+    (PlatformExchange::new(adapter), probe)
+}
+
+fn send(link: &mut PlatformExchange<VirtualAdapter>, command: &str) -> Result<String, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(link.exchange(command, Duration::from_secs(1)))
+        .map_err(String::from)
+}
+
+// REQ-040.4: the late answer of an unanswered Smart request, delivered by the platform before the next send, is
+// discarded once and the next command is still sent.
+#[test]
+fn req_040_4_late_answer_is_discarded_before_the_next_send() {
+    let (mut core, probe) = engaged();
+    probe.buffer_unsolicited();
+    probe.script("1003\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let unanswered = smart(&mut core, crate::elm::UdsSessionCommand::Enter);
+    assert!(unanswered.is_err(), "{unanswered:?}");
+    probe.arrive(&["7E8 06 50 03 00 32 01 F4"]);
+    let mark = probe.len();
+    smart(&mut core, crate::elm::UdsSessionCommand::TesterPresent).unwrap();
+    assert_eq!(probe.wires_since(mark)[0], "3E80\r");
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+}
+
+// REQ-040.6: a frame that matches no unanswered request stops all traffic before anything is sent, until a new
+// connection.
+#[test]
+fn req_040_6_unattributed_frame_stops_before_the_next_send() {
+    let (mut core, probe) = engaged();
+    probe.buffer_unsolicited();
+    probe.arrive(&["7E9 03 7F 10 11"]);
+    let mark = probe.len();
+    let stopped = smart(&mut core, crate::elm::UdsSessionCommand::TesterPresent);
+    assert!(stopped.is_err(), "{stopped:?}");
+    let read = smart(&mut core, crate::elm::UdsSessionCommand::Leave);
+    assert!(read.is_err(), "{read:?}");
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_err());
+    assert!(probe.wires_since(mark).is_empty());
+}
+
+// REQ-040.4: response pending keeps the request expected, so pending and final answer are both discarded.
+#[test]
+fn req_040_4_late_pending_and_final_answer_are_discarded() {
+    let (mut link, probe) = late_link();
+    link.expect_late_answer("7E8", 0x10);
+    probe.arrive(&["7E8 03 7F 10 78", "7E8 06 50 03 00 32 01 F4"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert_eq!(probe.len(), 1);
+    assert!(!link.transport_uncertain());
+}
+
+// REQ-040.4, REQ-040.6: an answer is attributed only to exactly one unanswered request; two candidates, a second
+// answer for one request, or a truncated frame stop without sending.
+#[test]
+fn req_040_6_ambiguous_repeated_or_truncated_late_frames_stop() {
+    for (expected, frames) in [
+        (2, &["7E8 06 50 03 00 32 01 F4"][..]),
+        (1, &["7E8 06 50 03 00 32 01 F4", "7E8 02 50 03"][..]),
+        (1, &["7E8 10 14 50 03"][..]),
+        (0, &["7E8 06 50 03 00 32 01 F4"][..]),
+    ] {
+        let (mut link, probe) = late_link();
+        for _ in 0..expected {
+            link.expect_late_answer("7E8", 0x10);
+        }
+        probe.arrive(frames);
+        assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
+        assert!(link.transport_uncertain(), "{frames:?}");
+        assert!(send(&mut link, "ATI\r").is_err(), "{frames:?}");
+        assert_eq!(probe.len(), 0, "{frames:?}");
+    }
 }
 
 // REQ-040.4, REQ-040.6: an unclean resynchronisation makes shared state

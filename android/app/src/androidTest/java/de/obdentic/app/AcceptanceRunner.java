@@ -205,6 +205,22 @@ public final class AcceptanceRunner extends Instrumentation {
             } finally { NativeCore.destroy(core); }
             passed("Mutation/raw-command rejection and deterministic offline re-decoding");
 
+            // REQ-040.6: frames the link buffered outside a request reach the core through the JNI tag; an
+            // unattributable frame stops the session before anything is sent, and it stays stopped.
+            int[] sent={0};
+            long stray=NativeCore.create(new NativeCore.Exchange() {
+                public String exchange(String command,long timeout){ sent[0]++; throw new AssertionError("Nothing may be sent after an unattributable frame"); }
+                @Override public String tryExchange(String command,long timeout){ return "U7E9 03 7F 10 11\r>"; }
+            });
+            try {
+                for(int attempt=0;attempt<2;attempt++){
+                    JSONObject stopped=new JSONObject(NativeCore.execute(stray,"initialize",""));
+                    require(!stopped.optBoolean("ok")&&stopped.toString().contains("reconnect required"),"REQ-040.6 unattributable frame stops before sending: "+stopped);
+                }
+                require(sent[0]==0,"REQ-040.6 nothing is sent after an unattributable frame");
+            } finally { NativeCore.destroy(stray); }
+            passed("REQ-040.6 unattributable buffered frames stop the core before any send");
+
             service.setDemo();
             waitFor(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"),"reconnect demo");
             legacyRecordingWithRemovedActions();

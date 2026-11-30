@@ -27,24 +27,122 @@ use crate::{
     vehicle_knowledge::EcuTargetMapping,
 };
 
+/// What one atomic platform exchange did (REQ-040.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Exchanged {
+    /// The command was sent; the adapter text up to and including the prompt.
+    Response(String),
+    /// Frames arrived outside any request since the last response; the command was **not** sent.
+    Unsolicited(String),
+}
+
 /// Implemented by the platform's synchronous BLE transport on its worker thread.
 pub trait Exchange: Send {
     fn exchange(&mut self, command: &str, timeout: Duration) -> Result<String, String>;
+
+    /// Atomically under the platform's link lock: return the frames buffered since the last response without
+    /// sending, or send and await the response. Transports that never buffer such frames keep the default.
+    fn try_exchange(&mut self, command: &str, timeout: Duration) -> Result<Exchanged, String> {
+        self.exchange(command, timeout).map(Exchanged::Response)
+    }
 }
 
 #[cfg(test)]
 mod acceptance_tests;
 
-struct PlatformExchange<E>(E);
+/// How long the answer of an unanswered Smart session request is still expected (REQ-040.4).
+const LATE_ANSWER_WINDOW: Duration = Duration::from_secs(2);
+
+/// The platform link plus the REQ-040.4/.6 classification of frames that arrived outside a request.
+struct PlatformExchange<E> {
+    link: E,
+    /// `(responder, service id, expected until)` of unanswered Smart session requests.
+    late: Vec<(String, u8, Instant)>,
+    /// Latched by an unattributable frame; only a new connection (a new `PlatformExchange`) clears it.
+    uncertain: bool,
+}
+
+impl<E> PlatformExchange<E> {
+    fn new(link: E) -> Self {
+        Self {
+            link,
+            late: Vec::new(),
+            uncertain: false,
+        }
+    }
+
+    /// Discards `frames` when every frame is the answer of exactly one unanswered request; a response-pending
+    /// answer keeps its request expected. Anything else (foreign, truncated, ambiguous or unexpected) is not
+    /// attributable.
+    fn discard_late(&mut self, frames: &str) -> bool {
+        let now = Instant::now();
+        self.late.retain(|(_, _, until)| now < *until);
+        let Ok(responses) = crate::elm::normalize_isotp_responses(frames, "", "late", false) else {
+            return false;
+        };
+        if responses.is_empty() || !responses.errors().is_empty() {
+            return false;
+        }
+        for response in responses.as_slice() {
+            let Some(responder) = &response.responder else {
+                return false;
+            };
+            let payload = response.payload.as_slice();
+            let matching: Vec<usize> = self
+                .late
+                .iter()
+                .enumerate()
+                .filter(|(_, (expected, sid, _))| {
+                    expected == responder.as_str()
+                        && (payload.first() == Some(&(sid + 0x40))
+                            || matches!(payload, [0x7F, service, _] if service == sid))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let [index] = matching[..] else {
+                return false;
+            };
+            if !matches!(payload, [0x7F, _, 0x78]) {
+                self.late.remove(index);
+            }
+        }
+        true
+    }
+}
+
 impl<E: Exchange> ElmExchange for PlatformExchange<E> {
     async fn exchange(
         &mut self,
         command: &str,
         timeout: Duration,
     ) -> Result<String, ExchangeError> {
-        self.0
-            .exchange(command, timeout)
-            .map_err(|error| TransportFailure::WriteFailed(error).into())
+        loop {
+            if self.uncertain {
+                return Err(TransportFailure::Unattributed(String::new()).into());
+            }
+            match self.link.try_exchange(command, timeout) {
+                Ok(Exchanged::Response(response)) => return Ok(response),
+                // Discarded late answers were recorded by the platform; retry the unsent command.
+                Ok(Exchanged::Unsolicited(frames)) if self.discard_late(&frames) => {}
+                Ok(Exchanged::Unsolicited(frames)) => {
+                    self.uncertain = true;
+                    return Err(TransportFailure::Unattributed(frames).into());
+                }
+                Err(error) => return Err(TransportFailure::WriteFailed(error).into()),
+            }
+        }
+    }
+
+    fn expect_late_answer(&mut self, responder: &str, sid: u8) {
+        self.late.push((
+            responder.to_owned(),
+            sid,
+            Instant::now() + LATE_ANSWER_WINDOW,
+        ));
+    }
+
+    fn transport_uncertain(&self) -> bool {
+        self.uncertain
     }
 }
 
@@ -79,7 +177,7 @@ impl<E: Exchange> MobileCore<E> {
                 .enable_time()
                 .build()
                 .map_err(|error| error.to_string())?,
-            session: Some(ElmSession::new(PlatformExchange(exchange))),
+            session: Some(ElmSession::new(PlatformExchange::new(exchange))),
             initialized: false,
             engine: None,
             vehicle_manufacturer: None,
@@ -2330,7 +2428,7 @@ mod tests {
         // second inventory re-initializes with the generic ELM reset (no
         // adapter identity check); the new discovery has no 7E8.
         *core.session.as_mut().unwrap().exchange_mut() =
-            PlatformExchange(Script(VecDeque::from([
+            PlatformExchange::new(Script(VecDeque::from([
                 ("ATZ\r", "ELM327\r>"),
                 ("ATE0\r", "OK\r>"),
                 ("ATL0\r", "OK\r>"),
@@ -2397,7 +2495,7 @@ mod tests {
     ];
 
     fn script_remaining(core: &mut MobileCore<Script>) -> usize {
-        core.session.as_mut().unwrap().exchange_mut().0 .0.len()
+        core.session.as_mut().unwrap().exchange_mut().link.0.len()
     }
 
     #[test]

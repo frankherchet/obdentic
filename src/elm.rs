@@ -24,6 +24,8 @@ pub(crate) enum TransportFailure {
     WriteFailed(String),
     CommandTimedOut(String),
     NotificationStreamEnded,
+    /// REQ-040.4/.6: frames arrived outside any request and match no unanswered request; nothing was sent.
+    Unattributed(String),
 }
 
 impl fmt::Display for TransportFailure {
@@ -35,6 +37,12 @@ impl fmt::Display for TransportFailure {
                 write!(formatter, "Carly command timed out: {command}")
             }
             Self::NotificationStreamEnded => formatter.write_str("Carly notification stream ended"),
+            Self::Unattributed(frames) => {
+                write!(
+                    formatter,
+                    "unattributed adapter frames {frames:?}; reconnect required"
+                )
+            }
         }
     }
 }
@@ -78,6 +86,17 @@ pub(crate) trait ElmExchange: Send {
         command: &str,
         command_timeout: Duration,
     ) -> impl Future<Output = Result<String, ExchangeError>> + Send;
+
+    /// REQ-040.4: a Smart session request from `responder` with service `sid` stayed unanswered; its answer may
+    /// still arrive outside any request for 2 s and is then discarded once. Transports that never deliver frames
+    /// outside a request ignore this.
+    fn expect_late_answer(&mut self, _responder: &str, _sid: u8) {}
+
+    /// REQ-040.6: true once the transport received frames it could not attribute; it sends nothing until a new
+    /// connection replaces it.
+    fn transport_uncertain(&self) -> bool {
+        false
+    }
 }
 
 /// An [`ElmExchange`] that also owns a connection lifecycle. Two adapters
@@ -842,6 +861,16 @@ pub(crate) enum UdsSessionCommand {
     TesterPresent,
 }
 
+impl UdsSessionCommand {
+    /// The request service id whose answers (`sid + 0x40` or `7F sid ..`) belong to this command.
+    pub(crate) fn service(self) -> u8 {
+        match self {
+            Self::TesterPresent => 0x3E,
+            Self::Enter | Self::Leave => 0x10,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UdsSessionOwner {
     Manual,
@@ -874,8 +903,11 @@ where
     pub(crate) fn exchange_mut(&mut self) -> &mut E {
         &mut self.exchange
     }
+    fn transport_uncertain(&self) -> bool {
+        self.shared_unsafe || self.exchange.transport_uncertain()
+    }
     pub(crate) fn ensure_safe(&self) -> Result<(), String> {
-        if self.shared_unsafe {
+        if self.transport_uncertain() {
             Err("shared transport is uncertain; reconnect required".into())
         } else {
             Ok(())
@@ -962,7 +994,7 @@ where
         &mut self,
         request: &TargetedReadRequest,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
-        if self.shared_unsafe {
+        if self.transport_uncertain() {
             return Err(ReadEvidenceError {
                 error: "shared transport is uncertain; reconnect required".into(),
                 observations: Vec::new(),
@@ -1104,7 +1136,7 @@ where
         expected: &ResponderIdentity,
         owner: UdsSessionOwner,
     ) -> Result<ReadEvidence, SessionCommandError> {
-        if self.shared_unsafe {
+        if self.transport_uncertain() {
             return Err(SessionCommandError {
                 error: "shared transport is uncertain; reconnect required".into(),
                 observations: Vec::new(),
@@ -1178,6 +1210,8 @@ where
                 self.resynchronise_session_target(target, expected).await?;
                 self.unanswered
                     .push((target_key(target, expected), command, Instant::now()));
+                self.exchange
+                    .expect_late_answer(expected.as_str(), command.service());
             }
             return Ok(ReadEvidence {
                 payload: Vec::new(),
@@ -1246,6 +1280,8 @@ where
             self.resynchronise_session_target(target, expected).await?;
             self.unanswered
                 .push((target_key(target, expected), command, Instant::now()));
+            self.exchange
+                .expect_late_answer(expected.as_str(), command.service());
         }
         match final_response {
             Some(payload) if payload.starts_with(&positive) => Ok(ReadEvidence {
@@ -3080,7 +3116,7 @@ pub(crate) fn normalize_mode01_multi_responses(
     normalize_isotp_responses(response, command, "Mode 01 multi-PID", false)
 }
 
-fn normalize_isotp_responses(
+pub(crate) fn normalize_isotp_responses(
     response: &str,
     request_echo: &str,
     label: &str,

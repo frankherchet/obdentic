@@ -5,7 +5,7 @@ use jni::{
     JNIEnv, JavaVM,
 };
 use obdentic::{
-    mobile::{execute_nonblocking, Exchange, MobileCore},
+    mobile::{execute_nonblocking, Exchange, Exchanged, MobileCore},
     semantic_tools::CancelHandle,
 };
 use std::{
@@ -22,13 +22,13 @@ struct JavaExchange {
     vm: JavaVM,
     object: GlobalRef,
 }
-impl Exchange for JavaExchange {
-    fn exchange(&mut self, command: &str, timeout: Duration) -> Result<String, String> {
+impl JavaExchange {
+    fn call(&mut self, method: &str, command: &str, timeout: Duration) -> Result<String, String> {
         let mut env = self.vm.attach_current_thread().map_err(|e| e.to_string())?;
         let command = env.new_string(command).map_err(|e| e.to_string())?;
         let result = env.call_method(
             self.object.as_obj(),
-            "exchange",
+            method,
             "(Ljava/lang/String;J)Ljava/lang/String;",
             &[
                 JValue::Object(command.as_ref()),
@@ -50,6 +50,22 @@ impl Exchange for JavaExchange {
         env.get_string(&JString::from(object))
             .map(Into::into)
             .map_err(|e| e.to_string())
+    }
+}
+impl Exchange for JavaExchange {
+    fn exchange(&mut self, command: &str, timeout: Duration) -> Result<String, String> {
+        self.call("exchange", command, timeout)
+    }
+
+    /// `NativeCore.Exchange.tryExchange` tags its result: `R` + response, or `U` + frames that arrived outside a
+    /// request (REQ-040.4), in which case nothing was sent.
+    fn try_exchange(&mut self, command: &str, timeout: Duration) -> Result<Exchanged, String> {
+        let tagged = self.call("tryExchange", command, timeout)?;
+        match tagged.split_at_checked(1) {
+            Some(("R", response)) => Ok(Exchanged::Response(response.to_owned())),
+            Some(("U", frames)) => Ok(Exchanged::Unsolicited(frames.to_owned())),
+            _ => Err("Android BLE returned an untagged exchange result".into()),
+        }
     }
 }
 #[derive(Clone)]
