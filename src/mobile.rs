@@ -276,6 +276,14 @@ impl<E: Exchange> MobileCore<E> {
             }
         };
         envelope["uds"] = self.uds_snapshot();
+        // REQ-040.6: typed signal that the platform must close the link and reconnect with full initialisation.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.ensure_safe().is_err())
+        {
+            envelope["transport_uncertain"] = json!(true);
+        }
         envelope.to_string()
     }
 

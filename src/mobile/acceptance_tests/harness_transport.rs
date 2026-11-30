@@ -1294,6 +1294,22 @@ fn req_040_12_smart_cannot_claim_while_the_manual_session_is_active() {
     );
 }
 
+// REQ-040.6: stop-all is a typed signal in the action envelope (not error text), so the platform closes the link
+// and reconnects with full initialisation. A clean envelope does not carry it.
+#[test]
+fn req_040_6_the_envelope_carries_a_typed_transport_uncertain_signal() {
+    let (mut core, probe) = engaged();
+    let clean = run(&mut core, "catalog", "");
+    assert!(clean.get("transport_uncertain").is_none(), "{clean}");
+    probe.buffer_unsolicited();
+    probe.arrive(&["7E9 03 7F 10 11"]);
+    let mark = probe.len();
+    let stopped = run(&mut core, "read", "engine.rpm");
+    assert_eq!(stopped["ok"], false, "{stopped}");
+    assert_eq!(stopped["transport_uncertain"], true, "{stopped}");
+    assert!(probe.wires_since(mark).is_empty());
+}
+
 // REQ-040.6: a confirmed Smart close (positive 50 01) records the default session for that target.
 #[test]
 fn req_040_6_smart_close_records_the_default_session() {
