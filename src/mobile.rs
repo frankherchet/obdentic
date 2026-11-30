@@ -3,6 +3,7 @@ mod assistant;
 pub use assistant::execute_nonblocking;
 pub mod coverage;
 pub(crate) mod knowledge;
+pub(crate) mod register;
 pub mod report;
 pub(crate) mod uds;
 
@@ -1068,15 +1069,20 @@ impl<E: Exchange> MobileCore<E> {
             "active":outcome.active,
             "target":outcome.target,
             "responder":outcome.responder,
-            "targets":self.uds.targets.iter().map(|entry| json!({
-                "target":entry.target,
-                "responder":entry.responder,
-                "observed":entry.observed,
-                "nrc":entry.nrc,
-                "observed_age_ms":entry.observed_at.map(|at| Instant::now().saturating_duration_since(at).as_millis()),
-                "assumed":entry.assumed_at(Instant::now()),
-                "maintained_age_ms":entry.maintained_at.map(|at| Instant::now().saturating_duration_since(at).as_millis())
-            })).collect::<Vec<_>>(),
+            "targets":self.uds.targets.iter().map(|entry| {
+                let now = Instant::now();
+                json!({
+                    "target":entry.target,
+                    "responder":entry.responder,
+                    "owner":entry.owner.as_str(),
+                    "observed":entry.observed.as_str(),
+                    "nrc":entry.nrc(),
+                    "observed_age_ms":entry.observed_at.map(|at| now.saturating_duration_since(at).as_millis()),
+                    "assumed":entry.assumed_at(now).as_str(),
+                    "isolation":entry.isolation.as_str(),
+                    "maintained_age_ms":entry.maintained_at.map(|at| now.saturating_duration_since(at).as_millis())
+                })
+            }).collect::<Vec<_>>(),
             "signals":outcome.signals,
             "observations":response_observations_json(&outcome.observations),
             "error":self.uds_error,

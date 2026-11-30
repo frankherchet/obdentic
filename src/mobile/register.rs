@@ -1,0 +1,235 @@
+//! REQ-040.3/.6/.12: one entry per validated target, keyed by request address and responder. The manual
+//! Diagnose session and the Smart owner write the same entries; they never hold entries at the same time.
+// The Smart owner (`UdsSessionState::smart_*`) gets its caller with the scheduler of #395.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::{ops::Deref, time::Duration, time::Instant};
+
+/// More than this since the last activation or tester present makes an extended assumption unconfirmed.
+const ASSUMPTION_HORIZON: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Owner {
+    Manual,
+    Smart,
+}
+
+impl Owner {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Smart => "smart",
+        }
+    }
+}
+
+/// What an attributed response from the target showed. Only a response changes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Observed {
+    Never,
+    Default,
+    Extended,
+    Refused(u8),
+}
+
+impl Observed {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Default => "default",
+            Self::Extended => "extended",
+            Self::Refused(_) => "refused",
+        }
+    }
+}
+
+/// The app's decision about the target's session, not an ECU observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Assumed {
+    Default,
+    Extended,
+    Unconfirmed,
+}
+
+impl Assumed {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Extended => "extended",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+/// Target-local standing. Anything but `Open` takes the target out of reads and further activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Isolation {
+    Open,
+    Refused,
+    Silent,
+    ReturnUnconfirmed,
+}
+
+impl Isolation {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Refused => "refused",
+            Self::Silent => "silent",
+            Self::ReturnUnconfirmed => "return_unconfirmed",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionEntry {
+    pub(crate) target: String,
+    pub(crate) responder: String,
+    pub(crate) owner: Owner,
+    pub(crate) observed: Observed,
+    pub(crate) observed_at: Option<Instant>,
+    pub(crate) assumed: Assumed,
+    pub(crate) maintained_at: Option<Instant>,
+    pub(crate) isolation: Isolation,
+}
+
+impl SessionEntry {
+    fn new(target: &str, responder: &str, owner: Owner) -> Self {
+        Self {
+            target: target.to_owned(),
+            responder: responder.to_owned(),
+            owner,
+            observed: Observed::Never,
+            observed_at: None,
+            assumed: Assumed::Unconfirmed,
+            maintained_at: None,
+            isolation: Isolation::Open,
+        }
+    }
+
+    fn matches(&self, target: &str, responder: &str) -> bool {
+        self.target.eq_ignore_ascii_case(target) && self.responder.eq_ignore_ascii_case(responder)
+    }
+
+    pub(crate) fn nrc(&self) -> Option<u8> {
+        match self.observed {
+            Observed::Refused(nrc) => Some(nrc),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.isolation != Isolation::Open
+    }
+
+    /// The assumption after the 4 s horizon: an overdue extended session is unconfirmed (REQ-040.2).
+    pub(crate) fn assumed_at(&self, now: Instant) -> Assumed {
+        match (self.assumed, self.maintained_at) {
+            (Assumed::Extended, Some(at))
+                if now.saturating_duration_since(at) > ASSUMPTION_HORIZON =>
+            {
+                Assumed::Unconfirmed
+            }
+            (assumed, _) => assumed,
+        }
+    }
+
+    pub(crate) fn activation_started(&mut self) {
+        self.assumed = Assumed::Unconfirmed;
+    }
+
+    pub(crate) fn activated(&mut self, observed_at: Instant, maintained_at: Instant) {
+        self.observed = Observed::Extended;
+        self.observed_at = Some(observed_at);
+        self.assumed = Assumed::Extended;
+        self.maintained_at = Some(maintained_at);
+        self.isolation = Isolation::Open;
+    }
+
+    pub(crate) fn returned_to_default(&mut self) {
+        self.observed = Observed::Default;
+        self.observed_at = Some(Instant::now());
+        self.assumed = Assumed::Default;
+    }
+
+    pub(crate) fn refused(&mut self, nrc: u8) {
+        self.observed = Observed::Refused(nrc);
+        self.observed_at = Some(Instant::now());
+        self.assumed = Assumed::Default;
+        self.isolation = Isolation::Refused;
+    }
+
+    pub(crate) fn maintained(&mut self, at: Instant) {
+        self.maintained_at = Some(at);
+    }
+
+    pub(crate) fn unconfirmed(&mut self) {
+        self.assumed = Assumed::Unconfirmed;
+    }
+
+    pub(crate) fn isolate(&mut self, reason: Isolation) {
+        self.assumed = Assumed::Unconfirmed;
+        self.isolation = reason;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Register {
+    entries: Vec<SessionEntry>,
+}
+
+impl Deref for Register {
+    type Target = [SessionEntry];
+
+    fn deref(&self) -> &[SessionEntry] {
+        &self.entries
+    }
+}
+
+impl Register {
+    pub(crate) fn find_mut(&mut self, target: &str, responder: &str) -> Option<&mut SessionEntry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.matches(target, responder))
+    }
+
+    /// The entry of this target for `owner`. Entries still assumed extended or unconfirmed under the other
+    /// owner refuse the claim; settled default entries change owner.
+    pub(crate) fn claim(
+        &mut self,
+        target: &str,
+        responder: &str,
+        owner: Owner,
+    ) -> Result<&mut SessionEntry, String> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.owner != owner && entry.assumed != Assumed::Default)
+        {
+            return Err("the manual and the Smart owner never hold sessions together".into());
+        }
+        for entry in &mut self.entries {
+            entry.owner = owner;
+        }
+        let index = match self
+            .entries
+            .iter()
+            .position(|entry| entry.matches(target, responder))
+        {
+            Some(index) => index,
+            None => {
+                self.entries
+                    .push(SessionEntry::new(target, responder, owner));
+                self.entries.len() - 1
+            }
+        };
+        Ok(&mut self.entries[index])
+    }
+
+    /// Shared uncertainty: no entry's assumption can be trusted (REQ-040.6).
+    pub(crate) fn mark_all_unconfirmed(&mut self) {
+        for entry in &mut self.entries {
+            entry.unconfirmed();
+        }
+    }
+}
