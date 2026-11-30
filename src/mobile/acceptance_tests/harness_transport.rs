@@ -1191,6 +1191,104 @@ fn smart(
         ))
 }
 
+fn smart_read_definition(
+    core: &MobileCore<VirtualAdapter>,
+) -> crate::knowledge_db::KnowledgeDefinition {
+    core.knowledge
+        .as_ref()
+        .unwrap()
+        .learning_candidates()
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.definition.semantic() == "air.intercooler_outlet_temperature")
+        .unwrap()
+        .definition
+}
+
+fn smart_read(
+    core: &mut MobileCore<VirtualAdapter>,
+    definition: &crate::knowledge_db::KnowledgeDefinition,
+) -> Result<crate::elm::ReadEvidence, crate::elm::ReadEvidenceError> {
+    let (target, responder) = core.engine_target().unwrap();
+    core.runtime
+        .block_on(core.session.as_mut().unwrap().read_knowledge_for(
+            definition,
+            &target,
+            &responder,
+            crate::elm::UdsSessionOwner::Smart,
+        ))
+}
+
+// REQ-040.4: pending is intermediate; exactly one correctly echoed final answer is accepted.
+#[test]
+fn req_040_4_smart_did_pending_then_final_is_attributed() {
+    let (mut core, probe) = engaged();
+    let definition = smart_read_definition(&core);
+    let did = definition.operation().did();
+    let command = format!("22{did:04X}\r");
+    let final_frame = format!("7E8 04 62 {:02X} {:02X} 00", did >> 8, did & 0xFF);
+    probe.script(
+        &command,
+        Some("7E0"),
+        Behavior::reply(&["7E8 03 7F 22 78", &final_frame]),
+    );
+    let result = smart_read(&mut core, &definition).unwrap();
+    assert_eq!(result.payload, [0x62, (did >> 8) as u8, did as u8, 0]);
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+}
+
+// REQ-040.4, REQ-040.6: foreign, truncated and multiple final frames stop all further traffic.
+#[test]
+fn req_040_6_smart_did_unassociated_or_extra_response_stops() {
+    for extra in ["7E9 03 7F 22 31", "7E8 10 0A 62 12", "7E8 03 7F 22 31"] {
+        let (mut core, probe) = engaged();
+        let definition = smart_read_definition(&core);
+        let did = definition.operation().did();
+        let command = format!("22{did:04X}\r");
+        let final_frame = format!("7E8 04 62 {:02X} {:02X} 00", did >> 8, did & 0xFF);
+        probe.script(
+            &command,
+            Some("7E0"),
+            Behavior::reply(&[&final_frame, extra]),
+        );
+        assert!(smart_read(&mut core, &definition).is_err(), "{extra}");
+        assert!(
+            core.session.as_ref().unwrap().ensure_safe().is_err(),
+            "{extra}"
+        );
+        let mark = probe.len();
+        assert!(smart_read(&mut core, &definition).is_err());
+        assert!(probe.wires_since(mark).is_empty());
+    }
+}
+
+// REQ-040.4: a silent DID resynchronises before a late answer is discarded.
+#[test]
+fn req_040_4_smart_silent_did_resynchronises_and_discards_late_answer() {
+    let (mut core, probe) = engaged();
+    probe.buffer_unsolicited();
+    let definition = smart_read_definition(&core);
+    let did = definition.operation().did();
+    let command = format!("22{did:04X}\r");
+    probe.script(&command, Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let mark = probe.len();
+    assert!(smart_read(&mut core, &definition).is_err());
+    assert_eq!(
+        probe.wires_since(mark),
+        [
+            ATSH_ENGINE,
+            ATCRA_ENGINE,
+            &command,
+            ATSH_ENGINE,
+            ATCRA_ENGINE
+        ]
+    );
+    let late = format!("7E8 04 62 {:02X} {:02X} 00", did >> 8, did & 0xFF);
+    probe.arrive(&[&late]);
+    assert!(smart(&mut core, crate::elm::UdsSessionCommand::Leave).is_ok());
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+}
+
 fn late_link() -> (PlatformExchange<VirtualAdapter>, TraceProbe) {
     let (adapter, probe) = adapter_only();
     probe.buffer_unsolicited();
