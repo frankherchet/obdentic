@@ -45,6 +45,9 @@ final class SmartSessionAcceptance {
     private static final Set<String> SESSION_DIDS = new HashSet<>(Arrays.asList("1628", "10F3", "11F6", "178C", "12CB", "1044", "1314", "105E", "105C", "113D", "100C", "163C", "163B", "167D", "123F", "123C", "11C4", "11C5"));
     private static final String[] CLAIMS = {"repar", "Regeneration bestätigt", "Diagnose abgeschlossen", "erledigt", "fertig", "geheilt"};
     private static final long WAIT = 90000;
+    /** `-e hold <ms>` of the focused runner: keeps the live card and the replay card on screen for a local look (screenshots are never published). */
+    static volatile long holdMs;
+    private static void hold() { if (holdMs > 0) SystemClock.sleep(holdMs); }
 
     /** Answers like the demo adapter, plus an engine ECU (7E0) that holds its own session: session DIDs answer only while it is extended. */
     private static final class Link implements ObdService.Link {
@@ -201,6 +204,7 @@ final class SmartSessionAcceptance {
         require(text.contains("Steuergerät 7E0→7E8 · beobachtet: erweiterte Sitzung") && text.contains("App nimmt an: erweitert") && text.contains("1 von der App angenommen"), "REQ-040.10 the Live Smart card shows the line: " + text);
         for (String claim : CLAIMS) require(!text.contains(claim), "REQ-040.9 no completion claim: " + text);
         require(MainActivity.smartSessionsAssumed(service.snapshot()) == 1, "REQ-040.10 the indicator counts one assumed session");
+        hold();
         waitFor(() -> count(l, "3E80") >= 2 && countReads(l) >= 3, "maintenance and session reads");
         // REQ-040.2: tester present never earlier than 2 s after the previous activation or tester present of that target
         long last = -1;
@@ -272,6 +276,7 @@ final class SmartSessionAcceptance {
         require(view != null && view.optBoolean("replay") && view.optInt("decoded") > 0 && view.optJSONArray("lines").length() == 1, "REQ-040.8 the second file replays on its own with the session line and re-decoded reads: " + view);
         String text = MainActivity.smartSessionText(service.snapshot());
         require(text.startsWith("Erweiterte Sitzungen laut Aufnahme") && text.contains("Offline neu dekodiert: ") && text.contains("beendet: vom Nutzer gestoppt"), "REQ-040.8 the card states that it shows the recording: " + text);
+        hold();
         require(MainActivity.smartSessionsAssumed(service.snapshot()) == 0, "REQ-040.10 a recording shows no assumed live session");
         service.openRecording(first);
         waitFor(() -> first.equals(service.snapshot().optString("replayFile")) && !service.snapshot().optBoolean("busy"), "replay of the first file");

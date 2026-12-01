@@ -12,7 +12,12 @@ import android.os.SystemClock;
  */
 public final class SmartSessionAcceptanceRunner extends Instrumentation {
     private String suite = "both";
-    @Override public void onCreate(Bundle args) { super.onCreate(args); if (args != null && args.getString("suite") != null) suite = args.getString("suite"); start(); }
+    @Override public void onCreate(Bundle args) {
+        super.onCreate(args);
+        if (args != null && args.getString("suite") != null) suite = args.getString("suite");
+        if (args != null && args.getString("hold") != null) SmartSessionAcceptance.holdMs = Long.parseLong(args.getString("hold"));
+        start();
+    }
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {

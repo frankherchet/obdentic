@@ -304,7 +304,7 @@ final class ComponentSmartAcceptance {
         waitFor(() -> !smart(service).optBoolean("active") && service.snapshot().optString("autoRecording").isEmpty(), "analysis stopped and own recording closed");
         require(service.snapshot().optString("message").startsWith("Smart-Analyse beendet") && smart(service).optString("reason").length() > 0, "REQ-039.1 the end is visible with its reason: " + service.snapshot().optString("message"));
         require(sameSelection(service, user) && sameSelection(service.vehicles.selection(vin), user), "REQ-036.1 the user's selection (shown and stored) is back: " + service.snapshot().getJSONArray("selected"));
-        require(count(l.commands, "1003") == sessions && count(l.commands, "1001") == returns && count(l.commands, "3E80") == testers, "REQ-036.1 the analysis never touches the session: " + l.commands);
+        require(count(l.commands, "1003") - sessions <= count(l.commands, "1001") - returns, "REQ-036.1/REQ-040.7 every session the analysis opened (SmartSessionAcceptance covers them) was returned by its end: " + l.commands);
         require(smart(service).optJSONArray("changes").length() > 0, "REQ-039.8 the latest changes stay visible after the stop");
 
         List<String> chain = new ArrayList<>(names(dir)); chain.removeAll(filesBefore); chain.removeIf(n -> !n.endsWith("-auto.jsonl")); Collections.sort(chain);
@@ -368,12 +368,12 @@ final class ComponentSmartAcceptance {
 
         reconnect(service, link, false); l = link[0];
         String next = service.snapshot().optString("autoRecording");
+        require(count(l.commands, "1003") == 0 && count(l.commands, "1001") == 0, "REQ-040.1 connecting opens no session");
         service.startSmart(); waitFor(() -> smart(service).optBoolean("active"), "smart analysis started on the new connection");
-        require(count(l.commands, "1003") == 0 && count(l.commands, "1001") == 0, "REQ-036.1 neither connecting nor starting the analysis opens a session");
         service.disconnect(); waitFor(() -> "disconnected".equals(service.snapshot().optString("phase")) && !smart(service).optBoolean("active") && service.snapshot().optString("autoRecording").isEmpty(), "disconnect ends the analysis");
         waitFor(() -> sameSelection(service, user), "selection restored after the disconnect");
         endsWithStop(new File(dir, next), "disconnected", "disconnect");
-        require(sameSelection(service.vehicles.selection(vin), user) && count(l.commands, "1003") == 0, "REQ-036.1 the stored selection is the user's, no session was ever opened");
+        require(sameSelection(service.vehicles.selection(vin), user) && count(l.commands, "1003") <= count(l.commands, "1001"), "REQ-036.1 the stored selection is the user's; a session the analysis opened was returned (REQ-040.7)");
         // every other way out of the live session ends a running analysis: opening a recording and switching to the demo (a restart of the app keeps nothing of it)
         reconnect(service, link, false); l = link[0];
         String viaReplay = service.snapshot().optString("autoRecording");
