@@ -569,7 +569,7 @@ impl<E: Exchange> MobileCore<E> {
                 "the user has not selected a recording",
             );
         };
-        let report = match report::report(path) {
+        let report = match report::report_with_identity(path) {
             Ok(report) => report,
             Err(error) => {
                 return tools::failure(
@@ -718,7 +718,8 @@ fn recording_view(report: &Value, identification: &BTreeSet<String>) -> Value {
     });
     json!({
         "recording":{"mode":report["mode"],"profile":report["profile"],"complete":report["complete"],
-            "event_count":report["event_count"],"outcome":report["outcome"]},
+            "event_count":report["event_count"],"outcome":report["outcome"],
+            "source_sha256":report["source_sha256"]},
         "signals":signals,
         "dtc_scan":dtc,
         "availability":availability,

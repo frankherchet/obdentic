@@ -128,7 +128,7 @@ public final class RecordingDiagnosisFacts {
         Object offset = location.opt("offset_us");
         if (offset instanceof Number && ((Number) offset).longValue() >= 0) record.put("offset_us", offset);
         Object at = location.opt("recorded_at");
-        if (at instanceof String) record.put("recorded_at", at);
+        if (at instanceof String || at instanceof Number) record.put("recorded_at", at);
         facts.put(fact);
         evidence.put(record);
     }

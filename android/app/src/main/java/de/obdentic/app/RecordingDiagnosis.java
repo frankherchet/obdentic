@@ -101,20 +101,37 @@ public final class RecordingDiagnosis {
             if (!nativeCall(core, "assistant.begin", "").optBoolean("ok")) throw failure("recording_unavailable");
             final long handle = core;
             JSONObject[] inspected = new JSONObject[1];
+            JSONObject reference = new JSONObject().put("recording_ref", source.getName());
             audit.runTool("turn1", null, "preflight", TOOL, "{}", true, "recording_preflight", () -> {
                 check();
                 inspected[0] = nativeCall(handle, "assistant.tool", "{\"tool\":\"recording_inspect\"}").getJSONObject("data");
-                return new AgentAuditSession.ToolResult(inspected[0], null, new JSONObject().put("recording_ref", source.getName()));
+                JSONObject result = inspected[0];
+                if ("ok".equals(result.optString("outcome"))) {
+                    facts = RecordingDiagnosisFacts.from(result);
+                    reference.put("source_sha256", result.getJSONObject("recording").getString("source_sha256"));
+                    JSONArray locations = new JSONArray();
+                    for (int i = 0; i < facts.evidence.length(); i++) {
+                        JSONObject evidence = facts.evidence.getJSONObject(i);
+                        locations.put(new JSONObject().put("number", evidence.getInt("number"))
+                            .put("event_line", evidence.getInt("event_line"))
+                            .put("offset_us", evidence.optLong("offset_us", -1) < 0 ? JSONObject.NULL : evidence.opt("offset_us"))
+                            .put("recorded_at", evidence.has("recorded_at") ? evidence.opt("recorded_at") : JSONObject.NULL));
+                    }
+                    reference.put("evidence", locations);
+                }
+                return new AgentAuditSession.ToolResult(result, null, facts == null ? null : reference);
             });
             JSONObject raw = inspected[0];
             if (!"ok".equals(raw.optString("outcome"))) {
                 throw failure("knowledge_pin_mismatch".equals(raw.optString("reason")) ? "knowledge_pin_mismatch" : "recording_unavailable");
             }
-            facts = RecordingDiagnosisFacts.from(raw);
-            outcome = diagnose(audit, raw);
+            outcome = diagnose(audit, raw, reference);
         } catch (AgentAuditSession.ModelFailure e) { outcome = e.outcome; }
         catch (InterruptedException e) { outcome = stop.get() == null ? "cancelled" : stop.get(); }
-        catch (IOException e) { outcome = "audit_failed"; }
+        catch (IOException e) {
+            outcome = audit != null && !audit.failed() && (source == null || !source.isFile())
+                ? "recording_unavailable" : "audit_failed";
+        }
         catch (JSONException | IllegalArgumentException | IllegalStateException | android.content.pm.PackageManager.NameNotFoundException e) {
             outcome = "invalid_recording_or_response";
         }
@@ -124,7 +141,7 @@ public final class RecordingDiagnosis {
         }
         // Clear cancellation interrupt before the final synchronous storage write.
         Thread.interrupted();
-        String stopped = stop.get();
+        String stopped = stop.getAndSet("finished");
         if (stopped != null && (audit == null || !audit.failed())) outcome = stopped;
         if (audit != null) {
             try { audit.finish(outcome); }
@@ -133,7 +150,7 @@ public final class RecordingDiagnosis {
         view.finished(outcome, "completed".equals(outcome) ? finding : "", facts == null ? new JSONArray() : facts.evidence);
     }
 
-    private String diagnose(AgentAuditSession audit, JSONObject raw) throws IOException, JSONException, InterruptedException {
+    private String diagnose(AgentAuditSession audit, JSONObject raw, JSONObject reference) throws IOException, JSONException, InterruptedException {
         boolean hasFacts = false;
         JSONObject sharing = facts.wire;
         int proposals = 0;
@@ -203,11 +220,13 @@ public final class RecordingDiagnosis {
                     if (proposals == PROPOSALS) return "tool_limit";
                     proposals++;
                     String name = item.optString("name"), args = item.optString("arguments");
-                    boolean allowed = TOOL.equals(name) && EMPTY_OBJECT.matcher(args).matches();
+                    String namespace = item.optString("namespace");
+                    boolean allowed = "recording".equals(namespace) && TOOL.equals(name)
+                        && item.opt("arguments") instanceof String && EMPTY_OBJECT.matcher(args).matches();
                     audit.runTool("turn1", requestId, "proposal" + proposals, name, args, allowed,
                         allowed ? "recording_only" : "recording_tool_refused", () -> {
                             check();
-                            return new AgentAuditSession.ToolResult(raw, null, new JSONObject().put("recording_ref", source.getName()));
+                            return new AgentAuditSession.ToolResult(raw, null, reference);
                         });
                     if (!allowed) return "tool_refused";
                     called = true;
@@ -239,9 +258,11 @@ public final class RecordingDiagnosis {
             .put("required", new JSONArray()).put("additionalProperties", false);
         JSONObject tool = new JSONObject().put("type", "function").put("name", TOOL).put("strict", true)
             .put("description", "Inspect the fixed saved recording, without any vehicle connection.").put("parameters", toolSchema);
-        return new JSONObject().put("model", model.model()).put("store", false).put("stream", true).put("max_output_tokens", 2048)
+        JSONObject namespace = new JSONObject().put("type", "namespace").put("name", "recording")
+            .put("description", "Read the selected saved recording.").put("tools", new JSONArray().put(tool));
+        return new JSONObject().put("model", model.model()).put("store", false).put("stream", true)
             .put("parallel_tool_calls", false).put("tool_choice", hasFacts ? "auto" : "required")
-            .put("tools", new JSONArray().put(tool)).put("input", input)
+            .put("tools", new JSONArray().put(namespace)).put("input", input)
             .put("instructions", "Antworte auf Deutsch. Rufe recording_inspect auf, wenn keine strukturierten Aufnahmefakten vorliegen. Verwende nur diese Fakten. Antworte danach mit einem JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste referenzierter Belegnummern). Unterscheide Messung und Schlussfolgerung. Unbekannte Werte sind keine Nullmessung und kein Beweis für einen gesunden Zustand. Kennzeichne alte Werte. Erfinde keine Messungen oder Belegnummern.");
     }
 

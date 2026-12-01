@@ -1,6 +1,83 @@
 //! Offline inspection of the independent agent-session JSONL audit.
 use serde_json::{json, Value};
-use std::{collections::HashMap, fs, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    path::Path,
+};
+
+fn resolve_evidence(audit: &Path, evidence: &Value) -> bool {
+    let Some(reference) = evidence.get("recording_ref").and_then(Value::as_str) else {
+        return false;
+    };
+    let source = Path::new(reference);
+    if source.components().count() != 1
+        || !matches!(
+            source.components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return false;
+    }
+    let source = audit.parent().unwrap_or(Path::new(".")).join(source);
+    let claims = match evidence.get("evidence") {
+        None if evidence.get("source_sha256").is_none() => return source.is_file(),
+        None => &[][..],
+        Some(Value::Array(claims)) => claims.as_slice(),
+        _ => return false,
+    };
+    let Some(expected_hash) = evidence.get("source_sha256").and_then(Value::as_str) else {
+        return false;
+    };
+    let mut by_line: HashMap<u64, Vec<&Value>> = HashMap::new();
+    let mut numbers = std::collections::HashSet::new();
+    for claim in claims {
+        let (Some(number), Some(line)) = (claim["number"].as_u64(), claim["event_line"].as_u64())
+        else {
+            return false;
+        };
+        if number == 0 || line <= 1 || !numbers.insert(number) {
+            return false;
+        }
+        by_line.entry(line).or_default().push(claim);
+    }
+    if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024) {
+        return false;
+    }
+    let Ok(file) = File::open(source) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut hash = Sha256::new();
+    let mut line = Vec::new();
+    let mut line_number = 0u64;
+    loop {
+        line.clear();
+        let Ok(count) = reader.read_until(b'\n', &mut line) else {
+            return false;
+        };
+        if count == 0 {
+            break;
+        }
+        hash.update(&line);
+        line_number += 1;
+        if let Some(at_line) = by_line.remove(&line_number) {
+            let Ok(event) = serde_json::from_slice::<Value>(&line) else {
+                return false;
+            };
+            if event["type"] != "action"
+                || at_line.into_iter().any(|claim| {
+                    claim["offset_us"] != event["offset_us"] || claim["recorded_at"] != event["at"]
+                })
+            {
+                return false;
+            }
+        }
+    }
+    by_line.is_empty() && format!("{:x}", hash.finalize()) == expected_hash
+}
 
 /// Inspect only evidenced events; malformed or interrupted tails are never treated as complete.
 pub fn inspect(path: &Path) -> Result<Value, String> {
@@ -12,7 +89,7 @@ pub fn inspect(path: &Path) -> Result<Value, String> {
     let mut open = HashMap::new();
     let mut ended = false;
     let mut diagnosis = Value::Null;
-    let mut references = Vec::new();
+    let mut references: Vec<Value> = Vec::new();
     for (expected, line) in (1u64..).zip(bytes.split_inclusive(|b| *b == b'\n')) {
         if !line.ends_with(b"\n") {
             break;
@@ -109,20 +186,14 @@ pub fn inspect(path: &Path) -> Result<Value, String> {
                 .map(|reference| json!({"recording_ref": reference}))
         });
         if let Some(evidence) = evidence {
-            let reference = evidence.get("recording_ref").and_then(Value::as_str);
-            let resolved = reference.is_some_and(|reference| {
-                let source = Path::new(reference);
-                source.components().count() == 1
-                    && matches!(
-                        source.components().next(),
-                        Some(std::path::Component::Normal(_))
-                    )
-                    && path
-                        .parent()
-                        .unwrap_or(Path::new("."))
-                        .join(source)
-                        .is_file()
-            });
+            // Repeated tool results point at the same immutable recording and mapping.
+            let resolved = references
+                .iter()
+                .find(|r| r["evidence_ref"] == evidence)
+                .map_or_else(
+                    || resolve_evidence(path, &evidence),
+                    |r| r["status"] == "resolved",
+                );
             references.push(json!({"seq": expected, "evidence_ref": evidence,
                 "status": if resolved { "resolved" } else { "unresolved" }}));
         }
@@ -138,4 +209,34 @@ pub fn inspect(path: &Path) -> Result<Value, String> {
         "events": events,
         "source_references": references,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_evidence_requires_the_original_source_and_recorded_event() {
+        let dir = std::env::temp_dir().join(format!("obdentic-evidence-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("capture.jsonl");
+        let audit = dir.join("audit.jsonl");
+        let original =
+            b"{\"type\":\"session\"}\n{\"type\":\"action\",\"at\":123,\"offset_us\":42}\n";
+        fs::write(&source, original).unwrap();
+        let mut reference = json!({"recording_ref":"capture.jsonl",
+            "source_sha256":format!("{:x}", Sha256::digest(original)),
+            "evidence":[{"number":1,"event_line":2,"offset_us":42,"recorded_at":123}]});
+        assert!(resolve_evidence(&audit, &reference));
+        reference["evidence"][0]["event_line"] = json!(3);
+        assert!(!resolve_evidence(&audit, &reference));
+        reference["evidence"][0]["event_line"] = json!(2);
+        reference["evidence"][0]["offset_us"] = json!(43);
+        assert!(!resolve_evidence(&audit, &reference));
+        reference["evidence"][0]["offset_us"] = json!(42);
+        fs::write(&source, b"{\"type\":\"session\",\"other\":true}\n{\"type\":\"action\",\"at\":123,\"offset_us\":42}\n").unwrap();
+        assert!(!resolve_evidence(&audit, &reference));
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }

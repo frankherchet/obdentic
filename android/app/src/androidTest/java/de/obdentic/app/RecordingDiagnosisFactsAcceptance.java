@@ -25,7 +25,7 @@ public final class RecordingDiagnosisFactsAcceptance {
         JSONObject unattributed = new JSONObject().put("semantic", "engine.load").put("value", 42)
             .put("unit", "%").put("provenance", new JSONObject().put("source", "live"));
         JSONObject scan = new JSONObject().put("event_line", 3).put("offset_us", 456)
-            .put("recorded_at", "2026-01-01T00:00:00Z")
+            .put("recorded_at", 1_767_225_600_000L)
             .put("stored", new JSONArray().put(new JSONObject().put("responder", "SECRET_RESPONDER")
                 .put("codes", new JSONArray().put("P010C").put("SECRET_CODE"))));
         JSONObject availability = new JSONObject().put("event_line", 4).put("offset_us", 789)
@@ -43,10 +43,12 @@ public final class RecordingDiagnosisFactsAcceptance {
         require(facts.getJSONObject(2).getString("code").equals("P010C"), "known DTC is included");
         require(facts.getJSONObject(3).getString("status").equals("not_answered"), "availability retained");
         String wire = projection.wire.toString();
-        require(!wire.contains("SECRET") && !wire.contains("2026-") && !wire.contains("90000"), "private fields never leave");
+        require(!wire.contains("SECRET") && !wire.contains("2026-") && !wire.contains("1767225600000") && !wire.contains("90000"),
+            "private fields never leave");
         require(projection.evidence.getJSONObject(0).getInt("event_line") == 2 &&
             projection.evidence.getJSONObject(2).getInt("event_line") == 3 &&
-            projection.evidence.getJSONObject(2).getLong("offset_us") == 456, "references identify exact events");
+            projection.evidence.getJSONObject(2).getLong("offset_us") == 456 &&
+            projection.evidence.getJSONObject(2).getLong("recorded_at") == 1_767_225_600_000L, "references identify exact events");
         JSONArray subset = projection.subset(Collections.singleton(3)).getJSONArray("facts");
         require(subset.length() == 1 && subset.getJSONObject(0).getInt("number") == 3, "explicit subset keeps stable number");
         boolean rejected = false;

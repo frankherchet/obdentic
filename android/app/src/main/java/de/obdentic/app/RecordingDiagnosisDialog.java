@@ -23,6 +23,7 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
     private final EditText question;
     private final LinearLayout content;
     private final AlertDialog dialog;
+    private final java.util.ArrayList<String> previews = new java.util.ArrayList<>();
     private AlertDialog choice;
     private boolean done;
 
@@ -35,7 +36,8 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
         int inset = Math.round(24 * activity.getResources().getDisplayMetrics().density);
         content.setPadding(inset, inset / 2, inset, inset / 2);
         scroll.addView(content);
-        status = line("Aufnahme: " + source.getName() + "\nKeine Fahrzeugverbindung. ChatGPT erhält erst nach deiner Freigabe Daten.");
+        line("Aufnahme: " + source.getName());
+        status = line("Keine Fahrzeugverbindung. ChatGPT erhält erst nach deiner Freigabe Daten.");
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         question = new EditText(activity);
         question.setSingleLine(true);
@@ -80,21 +82,26 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
         CompletableFuture<Boolean> answer = new CompletableFuture<>();
         activity.runOnUiThread(() -> {
             if (!dialog.isShowing()) { answer.complete(false); return; }
-            TextView preview = new TextView(activity);
-            preview.setTextIsSelectable(true);
-            try { preview.setText(new JSONObject(exactRequest).toString(2)); }
-            catch (org.json.JSONException invalid) { answer.complete(false); return; }
-            ScrollView scroll = new ScrollView(activity);
-            int padding = Math.round(24 * activity.getResources().getDisplayMetrics().density);
-            scroll.setPadding(padding, 0, padding, 0);
-            scroll.addView(preview);
-            choice = new AlertDialog.Builder(activity).setTitle("Daten an ChatGPT senden?").setView(scroll)
+            previews.add(exactRequest);
+            choice = preview("Daten an ChatGPT senden?", exactRequest)
                 .setPositiveButton("Diese Anfrage senden", (d, w) -> answer.complete(true))
                 .setNegativeButton("Nicht senden", (d, w) -> answer.complete(false)).create();
             choice.setOnDismissListener(d -> answer.complete(false));
             choice.show();
         });
         return await(answer);
+    }
+
+    private AlertDialog.Builder preview(String title, String exactRequest) {
+        TextView text = new TextView(activity);
+        text.setTextIsSelectable(true);
+        try { text.setText(new JSONObject(exactRequest).toString(2)); }
+        catch (org.json.JSONException invalid) { text.setText(exactRequest); }
+        ScrollView scroll = new ScrollView(activity);
+        int padding = Math.round(24 * activity.getResources().getDisplayMetrics().density);
+        scroll.setPadding(padding, 0, padding, 0);
+        scroll.addView(text);
+        return new AlertDialog.Builder(activity).setTitle(title).setView(scroll);
     }
 
     @Override public Set<Integer> reduce(JSONArray evidence) throws InterruptedException {
@@ -127,12 +134,29 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
             if (choice != null) choice.dismiss();
             if (!dialog.isShowing()) return;
             status.setText(message(outcome));
-            if (!finding.isEmpty()) line(finding).setTextIsSelectable(true);
+            question.setVisibility(View.GONE);
+            if (!finding.isEmpty()) {
+                line("KI-Einschätzung · keine Messung");
+                line(finding).setTextIsSelectable(true);
+            }
             if (evidence.length() > 0) {
                 line("Belege in dieser Aufnahme");
                 for (int i = 0; i < evidence.length(); i++) {
                     JSONObject item = evidence.optJSONObject(i);
                     if (item != null) line(label(item) + " · Ereigniszeile " + item.optInt("event_line")).setTextIsSelectable(true);
+                }
+            }
+            if (!previews.isEmpty()) {
+                line("Anfragevorschauen");
+                for (int i = 0; i < previews.size(); i++) {
+                    int index = i;
+                    android.widget.Button button = new android.widget.Button(activity);
+                    button.setText("Anfrage " + (i + 1) + " ansehen");
+                    button.setOnClickListener(v -> {
+                        choice = preview("Anfrage " + (index + 1), previews.get(index)).setPositiveButton("Schließen", null).create();
+                        choice.show();
+                    });
+                    content.addView(button);
                 }
             }
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setText("Schließen");

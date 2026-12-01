@@ -11,8 +11,11 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONException;
@@ -26,15 +29,22 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
     private final ChatGptAccount account;
     private volatile boolean cancelled;
     private volatile HttpsURLConnection connection;
+    private volatile AccountHttp.Cancellation tokenCancellation;
+    private volatile FutureTask<ChatGptAccount.Token> tokenTask;
 
     public ChatGptRecordingModel(ChatGptAccount account) { this.account = account; }
     @Override public String model() { return MODEL; }
     @Override public boolean eligible() {
         ChatGptAccount.Snapshot snapshot = account.snapshot();
-        return snapshot.status == ChatGptAccount.Status.CONNECTED && snapshot.phase != ChatGptAccount.Phase.DISCONNECTING;
+        return (snapshot.status == ChatGptAccount.Status.CONNECTED || snapshot.status == ChatGptAccount.Status.UNREACHABLE)
+            && snapshot.phase != ChatGptAccount.Phase.DISCONNECTING;
     }
     @Override public void cancel() {
         cancelled = true;
+        AccountHttp.Cancellation cancellation = tokenCancellation;
+        if (cancellation != null) cancellation.cancel();
+        FutureTask<ChatGptAccount.Token> acquisition = tokenTask;
+        if (acquisition != null) acquisition.cancel(true);
         HttpsURLConnection active = connection;
         if (active != null) new Thread(active::disconnect, "cancel-recording-model").start();
     }
@@ -49,7 +59,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
         check(deadlineMs);
         if (!eligible()) throw failure("account_unavailable");
         // This may refresh the account token; never acquire it during eligibility or preview.
-        ChatGptAccount.Token token = account.accessToken();
+        ChatGptAccount.Token token = token(deadlineMs);
         check(deadlineMs);
         if (token.value == null) throw failure(token.failure == ChatGptAccount.Failure.UNREACHABLE ? "network_error" : "account_unavailable");
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
@@ -62,6 +72,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
             active.setRequestProperty("Authorization", "Bearer " + token.value);
             active.setRequestProperty("Content-Type", "application/json");
             active.setRequestProperty("Accept", "text/event-stream");
+            active.setRequestProperty("User-Agent", "OBDentic");
             byte[] body = exactJson.getBytes(StandardCharsets.UTF_8);
             active.setFixedLengthStreamingMode(body.length);
             int remaining = (int) Math.min(Integer.MAX_VALUE, Math.max(1, deadlineMs - SystemClock.elapsedRealtime()));
@@ -82,12 +93,9 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
             int status = active.getResponseCode();
             check(deadlineMs);
             if (status != HttpURLConnection.HTTP_OK) {
-                JSONObject payload = errorPayload(active.getErrorStream());
-                event.accept(new JSONObject().put("type", "http_error").put("status", status).put("body", payload));
-                JSONObject error = payload.optJSONObject("error");
-                String code = error == null ? "" : error.optString("code");
+                AgentAuditSession.ModelFailure error = httpFailure(status, active.getErrorStream(), event);
                 check(deadlineMs);
-                throw failure(isUsageLimit(code) || status == 429 ? "usage_limit" : "provider_error");
+                throw error;
             }
             try (InputStream in = active.getInputStream()) {
                 parse(in, deadlineMs, event, () -> check(deadlineMs));
@@ -108,13 +116,61 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
         }
     }
 
+    private ChatGptAccount.Token token(long deadlineMs) {
+        AccountHttp.Cancellation cancellation = new AccountHttp.Cancellation();
+        tokenCancellation = cancellation;
+        FutureTask<ChatGptAccount.Token> acquisition = new FutureTask<>(() -> {
+            check(deadlineMs);
+            int remaining = (int) Math.min(Integer.MAX_VALUE, Math.max(1, deadlineMs - SystemClock.elapsedRealtime()));
+            return account.accessToken(cancellation, remaining);
+        });
+        tokenTask = acquisition;
+        if (cancelled) { cancellation.cancel(); acquisition.cancel(true); }
+        new Thread(acquisition, "recording-model-account").start();
+        try {
+            return acquisition.get(Math.max(1, deadlineMs - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw failure("cancelled");
+        } catch (java.util.concurrent.CancellationException e) {
+            check(deadlineMs);
+            throw failure("cancelled");
+        } catch (TimeoutException e) {
+            throw failure("timeout");
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof AgentAuditSession.ModelFailure) throw (AgentAuditSession.ModelFailure) e.getCause();
+            throw failure("account_unavailable");
+        } finally {
+            cancellation.cancel();
+            acquisition.cancel(true);
+            tokenTask = null;
+            tokenCancellation = null;
+        }
+    }
+
     private static boolean isUsageLimit(String code) {
         return "subscription_sharing_usage_limit_exceeded".equals(code)
             || "subscription_sharing_usage_unavailable".equals(code)
             || "rate_limit_exceeded".equals(code) || "insufficient_quota".equals(code);
     }
-    private static JSONObject errorPayload(InputStream in) throws IOException, JSONException {
-        if (in == null) return new JSONObject();
+    static AgentAuditSession.ModelFailure httpFailure(int status, InputStream in, Consumer<JSONObject> event) throws IOException, JSONException {
+        String body = errorPayload(in);
+        JSONObject payload;
+        try { payload = new JSONObject(body); } catch (JSONException e) { payload = null; }
+        event.accept(new JSONObject().put("type", "http_error").put("status", status).put("body", body));
+        JSONObject error = payload == null ? null : payload.optJSONObject("error");
+        String code = error == null ? "" : error.optString("code");
+        return failure(errorOutcome(status, code));
+    }
+
+    private static String errorOutcome(int status, String code) {
+        if (status == 401 || status == 403 || "invalid_api_key".equals(code)
+                || "invalid_token".equals(code) || "token_revoked".equals(code)) return "account_unavailable";
+        return status == 429 || isUsageLimit(code) ? "usage_limit" : "provider_error";
+    }
+
+    private static String errorPayload(InputStream in) throws IOException {
+        if (in == null) return "";
         try (InputStream input = in) {
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
             byte[] buffer = new byte[8192];
@@ -122,8 +178,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
                 if (bytes.size() + n > MAX_EVENT) throw failure("incomplete");
                 bytes.write(buffer, 0, n);
             }
-            if (bytes.size() == 0) return new JSONObject();
-            return new JSONObject(bytes.toString(StandardCharsets.UTF_8.name()));
+            return bytes.toString(StandardCharsets.UTF_8.name());
         }
     }
 
@@ -160,7 +215,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
                     JSONObject response = item.optJSONObject("response");
                     JSONObject error = response == null ? item.optJSONObject("error") : response.optJSONObject("error");
                     String code = error == null ? item.optString("code", "") : error.optString("code", "");
-                    throw failure(isUsageLimit(code) ? "usage_limit" : "provider_error");
+                    throw failure(errorOutcome(0, code));
                 }
             } else if (line.startsWith("data:")) {
                 String value = line.substring(5);

@@ -32,6 +32,17 @@ public final class ChatGptRecordingModelAcceptance {
         } catch (AgentAuditSession.ModelFailure failure) {
             require("network_error".equals(failure.outcome), "wrong network outcome");
         }
+        try {
+            received.clear();
+            AgentAuditSession.ModelFailure limited = ChatGptRecordingModel.httpFailure(429,
+                new ByteArrayInputStream("Too many requests".getBytes(StandardCharsets.UTF_8)), received::add);
+            require("usage_limit".equals(limited.outcome), "non-JSON 429 not classified");
+            require(received.size() == 1 && received.get(0).optInt("status") == 429
+                && "Too many requests".equals(received.get(0).optString("body")), "HTTP error not audited");
+            require("account_unavailable".equals(ChatGptRecordingModel.httpFailure(401,
+                new ByteArrayInputStream(new byte[0]), ignored -> {}).outcome), "unauthorized not classified");
+        } catch (Exception e) { throw new AssertionError(e); }
+        expect("account_unavailable", "data: {\"type\":\"error\",\"error\":{\"code\":\"token_revoked\"}}\n\n", new ArrayList<>());
     }
     private static void parse(String s, ArrayList<JSONObject> received) {
         ChatGptRecordingModel.parseSse(new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8)),

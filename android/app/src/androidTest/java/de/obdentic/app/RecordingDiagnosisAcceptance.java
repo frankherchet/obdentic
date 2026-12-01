@@ -16,6 +16,7 @@ import org.json.JSONObject;
 final class RecordingDiagnosisAcceptance {
     private static final String FOREIGN = "foreign-identifier-marker";
     private interface Script { void send(String body, int index, Consumer<JSONObject> events) throws Exception; }
+    interface AuditLog { JSONArray read(String outcome) throws Exception; }
     private static final class Model implements RecordingModelClient {
         final ArrayList<String> requests = new ArrayList<>();
         final CountDownLatch sent = new CountDownLatch(1), cancelled = new CountDownLatch(1);
@@ -54,7 +55,7 @@ final class RecordingDiagnosisAcceptance {
         }
     }
 
-    static void run(Context context) throws Exception {
+    static void run(Context context, AuditLog audit) throws Exception {
         File source = File.createTempFile("recording-diagnosis", ".jsonl", context.getCacheDir());
         try {
             write(source, List.of(
@@ -62,7 +63,7 @@ final class RecordingDiagnosisAcceptance {
                 action("read", 1_000, new JSONObject("{\"semantic\":\"engine.maf\",\"response\":[65,16,3,232]}")),
                 action("dtc.scan", 2_000, new JSONObject().put("raw_response", "7E8 03 43 04 01\r>")),
                 "{\"type\":\"session_end\",\"reason\":\"stopped\",\"offset_us\":3000}"));
-            replay(context, source);
+            replay(context, source, audit);
         } finally { Files.deleteIfExists(source.toPath()); }
     }
 
@@ -75,11 +76,17 @@ final class RecordingDiagnosisAcceptance {
             .put("at", "2026-01-01T10:00:00Z").put("result", new JSONObject().put("ok", true).put("data", data)).toString();
     }
 
-    private static void replay(Context context, File source) throws Exception {
+    private static void replay(Context context, File source, AuditLog audit) throws Exception {
         RecordingDiagnosisFactsAcceptance.run();
         ChatGptRecordingModelAcceptance.run();
         // REQ-050.1/.4/.11/.14: real native recording and audit with a scripted offline EGR/MAF model.
         Model offline = new Model((body, index, events) -> {
+            JSONObject request = new JSONObject(body);
+            JSONObject namespace = request.getJSONArray("tools").getJSONObject(0);
+            require(!request.optBoolean("store", true) && request.optBoolean("stream") && !request.has("max_output_tokens")
+                && "namespace".equals(namespace.getString("type")) && "recording".equals(namespace.getString("name"))
+                && "recording_inspect".equals(namespace.getJSONArray("tools").getJSONObject(0).getString("name")),
+                "REQ-050.4 request obeys the ChatGPT-plan Responses route contract");
             if (index == 1) complete(events, call("recording_inspect", "{}"), message(FOREIGN));
             else {
                 JSONArray facts = requestFacts(body);
@@ -107,6 +114,31 @@ final class RecordingDiagnosisAcceptance {
             JSONObject evidence = replay.evidence.getJSONObject(i);
             int line = evidence.getInt("event_line");
             require(line > 1 && line <= lines.size() && "action".equals(new JSONObject(lines.get(line - 1)).optString("type")), "local evidence refers to a recording action");
+        }
+
+        JSONArray transcript = audit.read("completed");
+        ArrayList<String> auditedRequests = new ArrayList<>();
+        JSONObject sourceReference = null;
+        int dispatched = 0;
+        for (int i = 0; i < transcript.length(); i++) {
+            JSONObject event = transcript.getJSONObject(i);
+            JSONObject data = event.getJSONObject("data");
+            if ("request_intent".equals(event.optString("type"))) auditedRequests.add(data.getJSONObject("request").toString());
+            if ("request_dispatched".equals(event.optString("type"))) dispatched++;
+            if ("tool_end".equals(event.optString("type")) && "preflight".equals(event.optString("tool_call_id")))
+                sourceReference = data.getJSONObject("evidence_ref");
+        }
+        require(auditedRequests.equals(offline.requests) && dispatched == 2, "REQ-050.4 audit reconstructs exact dispatched requests");
+        require(sourceReference != null && source.getName().equals(sourceReference.getString("recording_ref"))
+            && sourceReference.getString("source_sha256").matches("[a-f0-9]{64}"), "audit binds the source file to its exact digest");
+        JSONArray referenceLocations = sourceReference.getJSONArray("evidence");
+        require(referenceLocations.length() == replay.evidence.length(), "audit preserves each evidence number");
+        for (int i = 0; i < referenceLocations.length(); i++) {
+            JSONObject location = referenceLocations.getJSONObject(i);
+            JSONObject event = new JSONObject(lines.get(location.getInt("event_line") - 1));
+            require(location.getInt("number") == replay.evidence.getJSONObject(i).getInt("number")
+                && location.getLong("offset_us") == event.getLong("offset_us")
+                && location.get("recorded_at").equals(event.get("at")), "audit numbers resolve to exact event lines");
         }
 
         // REQ-050.2/.7: initial denial and renewed denial dispatch no unapproved request.
@@ -176,6 +208,13 @@ final class RecordingDiagnosisAcceptance {
             Result partial = execute(context, source, fails, false, new Result(0));
             partial.expect(kind);
             require(fails.requests.size() == 1 && partial.evidence.length() > 0 && partial.finding.isEmpty(), "partial result remains separate from diagnosis");
+            JSONArray trace = audit.read(kind);
+            boolean retained = false;
+            for (int i = 0; i < trace.length(); i++) {
+                JSONObject event = trace.getJSONObject(i);
+                retained |= "response_delta".equals(event.optString("type")) && "partial".equals(event.getJSONObject("data").optString("delta"));
+            }
+            require(retained, "REQ-050.10 partial provider evidence preserved in the offline audit");
         }
 
         // REQ-050.12: a reduced request is approved anew; never dispatch the too-large payload.
@@ -201,7 +240,7 @@ final class RecordingDiagnosisAcceptance {
         return new JSONObject(new JSONObject(body).getJSONArray("input").getJSONObject(1).getString("content")).getJSONArray("facts");
     }
     private static JSONObject call(String name, String args) throws Exception {
-        return new JSONObject().put("type", "function_call").put("name", name).put("arguments", args);
+        return new JSONObject().put("type", "function_call").put("namespace", "recording").put("name", name).put("arguments", args);
     }
     private static JSONObject message(String text) throws Exception {
         return new JSONObject().put("type", "message").put("content", new JSONArray()
