@@ -255,7 +255,7 @@ session; one action starts it. It continues the running automatic recording or, 
 "Dauer-Aufzeichnung" off, starts one itself and fails visibly if none can be written; stopping
 leaves the setting unchanged. It is never automatic and is refused (with the
 reason) in demo, replay, while an extended session, a job, a named recording or a test
-sequence runs. It stays in the default session, sends no session change and needs no
+sequence runs. It stays in the default session unless the extended sessions below apply, and needs no
 interaction while driving. It ends on user stop, disconnect, loss of the recording, error or
 conflicting work, with the reason recorded and shown.
 
@@ -285,9 +285,36 @@ due read; it reports what was sent, the decoded value of a qualifying read, the 
 capacity-limited targets, the session-restricted targets with their code and the wait until the next step.
 Retries follow the rate limit of ADR 0006 (2 s, 4 s, then a 60 s cool-down, no hard cap per drive; at most 3
 sessions within a 50 % maintenance budget). Other functional work, the end of the Smart run and `stop` close
-every assumed session with `10 01`; an uncertain link stops all traffic. The Android service does not call
-these actions yet: wiring, display and recording are the next slice (#396), so the app still stays in the
-default session during Smart analysis.
+every assumed session with `10 01`; an uncertain link stops all traffic.
+
+*Android wiring, display, recording and replay (#396, REQ-040.1/.7/.8/.9/.10/.12).* `ObdService` calls the
+scheduler actions only inside a user-started live Smart run: `smart.session.start` once, right after the
+planner started and only when the identified engine ECU has session-flagged Knowledge signals; then one
+`smart.session.step` per poll. The planner's `smart.plan.step` hands over `session_wants` (the session-flagged
+signals whose baseline coverage is unfinished) and `first_pass_done` (no default-session signal is waiting for
+its first attempt); the service names those keys and nothing else, drops a signal for the run when it is
+unsupported, restricted or rejected, and re-reads the others every 500 ms. Nothing activates a session at app
+start, connect, discovery, reconnect, in demo or replay (the start is refused there), or when a manual
+session exists. User stop, disconnect (before the link closes), another job, a manual session, the loss of
+the recording and an error end the run with `smart.session.stop` and its reason; a lost link and an uncertain
+transport (`transport_uncertain`, REQ-040.6) send nothing more, mark every assumption unconfirmed and
+reconnect with full initialisation. The Live Smart card shows one line per ECU: what its last answer showed
+(observed), what the app assumes, uncertainty (unconfirmed), isolation, refusal with its code, retry or
+cool-down wait, capacity limit and the confirmed or unconfirmed return after the end; the persistent
+"UDS erweiterte Sitzung aktiv" indicator adds the number of app-assumed sessions. The text states that
+both are the app's view and never describes an activation as diagnostic completion, repair or regeneration.
+The running recording carries the raw TX/RX of every session request as `wire` events and one `action`
+record per scheduler step that sent something: `smart.session.start`, `smart.session.step` (activation, the
+first one per target with `requested`, maintenance, close, read; with the target, the observed and assumed
+state of every target, the retry standing with its wait and the session-restricted targets with their
+response code), `smart.session.stop` (reason and the confirmed returns) and, at the start of each rotated
+file, `smart.session.resume`. A read record carries its raw observations and `smart_session` (target,
+responder, observed and assumed state when it was sent); the coverage fact that follows counts it as a
+decoded read of the owning ECU in the extended session. A definitive activation refusal leaves the target's
+signals session-restricted in the ledger. Replay shows the recorded lines ("laut Aufnahme"), re-decodes every
+read offline through `replay.read` (which accepts a Smart read only with its validated target and an assumed
+extended session) and never sends. Simulated acceptance: `SmartSessionAcceptance` (the entry-point table is
+in its Javadoc) and `smart_session_tests.rs`; behaviour on the vehicle belongs to #178.
 
 Unconfirmed returns remain pending across stops and new runs: the second `10 01` waits for the late-response
 window and precedes any new activation; a second failure isolates the target. Maintenance and the four-second

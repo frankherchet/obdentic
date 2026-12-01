@@ -97,7 +97,7 @@ public class MainActivity extends Activity {
     private ScrollView scroll;
     private TextView pageTitle, status, udsIndicator, udsRemaining;
     private Button back, modeButton;
-    private TextView smartSummary, smartChanges;
+    private TextView smartSummary, smartChanges, smartSessions;
     private String lastSmartSet="";
     public volatile Dialog activeSignalSelector;
     private Button chip;
@@ -241,7 +241,7 @@ public class MainActivity extends Activity {
         switch(phase){case "ready":return "LIVE · ADAPTER";case "scanning":return "LIVE · SUCHE …";case "connecting":return "LIVE · VERBINDET …";default:return state.optBoolean("autoPending")?"LIVE · GETRENNT · AUTOMATISCHER VERSUCH":"LIVE · GETRENNT";}
     }
     private String udsStructureKey(){JSONObject uds=state.optJSONObject("uds");return uds==null?"":uds.optString("state")+"|"+uds.optBoolean("active")+"|"+uds.optString("error")+"|"+uds.optString("target",uds.optString("target_id"));}
-    private void updateUdsStatus(){if(udsIndicator==null)return;boolean active=udsActive(state);udsIndicator.setText("UDS erweiterte Sitzung aktiv");udsIndicator.setVisibility(active?View.VISIBLE:View.GONE);udsIndicator.setContentDescription(active?"UDS erweiterte Sitzung aktiv":"UDS Standardsitzung");if(udsRemaining!=null)udsRemaining.setText(udsStatusText());}
+    private void updateUdsStatus(){if(udsIndicator==null)return;int smart=smartSessionsAssumed(state);boolean manual=udsActive(state),active=manual||smart>0;String label="UDS erweiterte Sitzung aktiv"+(manual||smart==0?"":" · "+smart+" angenommen");udsIndicator.setText(label);udsIndicator.setVisibility(active?View.VISIBLE:View.GONE);udsIndicator.setContentDescription(active?label+(manual?"":" · Annahme der App, nicht vom Steuergerät bestätigt"):"UDS Standardsitzung");if(udsRemaining!=null)udsRemaining.setText(udsStatusText());}
     private String udsStatusText(){JSONObject uds=state.optJSONObject("uds");if(udsActive(state)){long seconds=uds==null?0:uds.optLong("remaining_s",uds.optLong("remaining_ms")/1000);String target=uds==null?"":uds.optString("target",uds.optString("target_id"));return "UDS erweiterte Sitzung aktiv"+(target.isEmpty()?"":" · "+target)+(seconds>0?" · noch etwa "+seconds+" s":"");}String error=uds==null?"":uds.optString("error");if(error.isEmpty()&&uds!=null&&"indeterminate".equals(uds.optString("state")))error="Sitzungsstatus unklar";return error.isEmpty()?udsEnableBlocker():"Erweiterte Sitzung nicht aktiv · "+error;}
     private String udsEnableBlocker(){if(!state.optString("mode","live").equals("live"))return "Nur im Livebetrieb verfügbar";if(!state.optString("phase").equals("ready"))return "Erst eine bereite Live-Verbindung herstellen";if(!state.optString("recording").isEmpty())return "Während einer Aufzeichnung nicht aktivierbar";JSONObject uds=state.optJSONObject("uds");if(uds!=null&&"indeterminate".equals(uds.optString("state")))return "UDS-Sitzungsstatus unklar · Adapter neu verbinden";if(state.optBoolean("busy"))return "Ein Diagnoseauftrag läuft";if(!identifiedEngineResponded())return "Erst ein identifiziertes Motorsteuergerät erkennen";if(!udsCandidatesExpected())return "Keine passenden session-markierten Knowledge-Messwerte verfügbar";return "";}
     private boolean identifiedEngineResponded(){JSONObject result=state.optJSONObject("ecuDiscovery"),record=selectedVehicle();if((result==null||result.length()==0)&&record!=null)result=record.optJSONObject("ecu_discovery");JSONArray targets=result==null?null:result.optJSONArray("targets");for(int i=0;targets!=null&&i<targets.length();i++){JSONObject target=targets.optJSONObject(i);if(target==null||!"present".equals(target.optString("status")))continue;String role=target.optString("role",target.optString("logical_role"));boolean engine=role.toLowerCase(java.util.Locale.ROOT).contains("engine")||role.toLowerCase(java.util.Locale.ROOT).contains("motor"),identified=false;JSONArray identity=target.optJSONArray("identity");if(identity==null)identity=target.optJSONArray("identification");for(int j=0;identity!=null&&j<identity.length();j++){JSONObject item=identity.optJSONObject(j);if(item==null)continue;String semantic=item.optString("semantic"),value=item.optString("value");if(semantic.contains("logical_role")&&(value.toLowerCase(java.util.Locale.ROOT).contains("engine")||value.toLowerCase(java.util.Locale.ROOT).contains("motor")))engine=true;if(!value.isEmpty()||positiveUdsResponse(item.opt("response")))identified=true;}if(engine&&identified)return true;}return false;}
@@ -416,7 +416,7 @@ public class MainActivity extends Activity {
         switch(state){case "rejected":return "abgelehnt";case "error":return "Fehler";case "no_answer":return "ohne Antwort";case "unsupported":return "nicht unterstützt";case "empty":return "leer";case "gap":return "Messlücke";case "session_restricted":return "Sitzung nötig";case "implausible":return "unplausibel";case "context_not_fresh":return "Kontext veraltet";default:return "";}
     }
     private static String duration(long ms){long s=ms/1000;return s>=60?(s/60)+" min "+(s%60)+" s":s+" s";}
-    private void render(){body.removeAllViews();valueViews.clear();freshnessViews.clear();graphViews.clear();rangeViews.clear();udsRemaining=null;coverageView=null;smartSummary=smartChanges=null;
+    private void render(){body.removeAllViews();valueViews.clear();freshnessViews.clear();graphViews.clear();rangeViews.clear();udsRemaining=null;coverageView=null;smartSummary=smartChanges=smartSessions=null;
         switch(screen){case LIVE:live();break;case DIAGNOSE:diagnose();break;case AUFNAHMEN:recordings();break;case ADAPTER:connection();break;case FAHRZEUGE:vehicles();break;default:accountTab();}}
     private void live(){
         title("Live");
@@ -516,6 +516,7 @@ public class MainActivity extends Activity {
             smallNote(c,active?"Die Messwerte werden automatisch gewählt; die Auswahl ist gesperrt, bis du die Smart-Analyse beendest. Es ist keine Bedienung während der Fahrt nötig.":"Einmal starten: plant die Messwerte automatisch nach dem Fahrzustand (Kühlung, DPF, Turbo, Rail, AGR) und deckt über mehrere Fahrten alle lesbaren Messwerte ab. Nur Lesen, keine Bedienung während der Fahrt nötig.",MUTED);
         }
         smartChanges=text("",12,MUTED);smartChanges.setPadding(0,dp(4),0,dp(4));c.addView(smartChanges);
+        smartSessions=text("",13,TEXT);smartSessions.setPadding(0,dp(4),0,dp(4));c.addView(smartSessions);
         updateSmartStatus();
     }
     private String smartStructureKey(){JSONObject smart=state.optJSONObject("smart");boolean replay=state.optString("mode","live").equals("replay");return smartActive(state)+"|"+replay+"|"+(smart!=null&&smart.optBoolean("replay"))+"|"+(replay||smartActive(state)?"":ObdService.smartBlocker(state));}
@@ -611,7 +612,7 @@ public class MainActivity extends Activity {
                 long retry=skip.has("retry_at_mono")?skip.optLong("retry_at_mono")-android.os.SystemClock.elapsedRealtime():-1;
                 if(retry>0)s.append(" · neuer Versuch in ").append(ageText(retry));}
         }
-        if(smart!=null&&smart.optInt("session_targets")>0)s.append("\n").append(smart.optInt("session_targets")).append(" Messwerte brauchen die erweiterte Sitzung · hier nicht verwendet");
+        if(smart!=null&&smart.optInt("session_targets")>0){JSONObject sessions=state.optJSONObject("smartSession");s.append("\n").append(smart.optInt("session_targets")).append(" Messwerte brauchen die erweiterte Sitzung · ").append(sessions!=null&&sessions.optBoolean("running")&&!replay?"Smart fordert sie erst nach dem ersten Durchlauf der Standard-Messwerte an":"hier nicht verwendet");}
         return s.toString();
     }
     /** The latest plan changes: time, goal, what happened and why. */
@@ -635,6 +636,44 @@ public class MainActivity extends Activity {
         smartSummary.setText(smartSummaryText(state));smartSummary.setTextColor(active&&!replay?ACCENT:MUTED);
         String changes=smartChangesText(smart);
         smartChanges.setText(changes);smartChanges.setVisibility(changes.isEmpty()?View.GONE:View.VISIBLE);
+        if(smartSessions!=null){String sessions=smartSessionText(state);smartSessions.setText(sessions);smartSessions.setVisibility(sessions.isEmpty()?View.GONE:View.VISIBLE);}
+    }
+    /** The number of extended sessions the app assumes for Smart right now (live only; never from a recording). */
+    static int smartSessionsAssumed(JSONObject state){JSONObject view=state.optJSONObject("smartSession");return view!=null&&view.optBoolean("running")&&!view.optBoolean("replay")&&!state.optString("mode","live").equals("replay")?view.optInt("count"):0;}
+    static String sessionReason(String token){
+        switch(token){case "user":return "vom Nutzer gestoppt";case "disconnect":return "Verbindung getrennt";case "error":return "Fehler, keine weitere Anforderung";case "conflicting_work":return "anderer Auftrag gestartet";
+            case "transport_uncertain":return "Adapterzustand unklar, Verbindung wird neu aufgebaut";case "run_ended":return "Smart-Analyse beendet";default:return token;}
+    }
+    /** REQ-040.10: one line per ECU. Observed (what a response showed) and assumed (the app's decision) are separate statements; nothing here claims a state that was not observed, a diagnosis, a repair or a regeneration. */
+    public static String smartSessionText(JSONObject state){
+        JSONObject view=state.optJSONObject("smartSession");if(view==null||view.length()==0)return "";
+        boolean replay=view.optBoolean("replay"),running=view.optBoolean("running");JSONArray lines=view.optJSONArray("lines");String reason=view.optString("reason"),refusal=view.optString("refusal");
+        if(!refusal.isEmpty())return "Erweiterte Sitzungen: nicht angefordert · "+refusal;
+        StringBuilder s=new StringBuilder(replay?"Erweiterte Sitzungen laut Aufnahme":"Erweiterte Sitzungen (Smart)");
+        if(running)s.append(" · ").append(view.optInt("count")).append(" von der App angenommen");
+        else s.append(" · beendet").append(reason.isEmpty()?"":": "+sessionReason(reason));
+        if(lines==null||lines.length()==0)s.append("\n• noch keine Sitzung angefordert");
+        for(int i=0;lines!=null&&i<lines.length();i++){JSONObject line=lines.optJSONObject(i);if(line!=null)s.append("\n").append(sessionLine(line,replay));}
+        if(replay&&(view.optInt("decoded")>0||view.optInt("undecoded")>0))s.append("\nOffline neu dekodiert: ").append(view.optInt("decoded")).append(" Messwerte mit Wert, ").append(view.optInt("undecoded")).append(" ohne Wert");
+        s.append("\nBeobachtet = Antwort des Steuergeräts; angenommen = Annahme der App. Beides ist die Sicht der App und vom Steuergerät nicht bestätigt.");
+        return s.toString();
+    }
+    private static String sessionLine(JSONObject line,boolean replay){
+        String observed=line.optString("observed","never"),assumed=line.optString("assumed","default"),standing=line.optString("standing");
+        StringBuilder s=new StringBuilder("• Steuergerät ").append(line.optString("request")).append("→").append(line.optString("responder")).append(" · beobachtet: ");
+        switch(observed){case "default":s.append("Standard-Sitzung");break;case "extended":s.append("erweiterte Sitzung");break;case "not_extended":s.append("Antwort wie außerhalb der Sitzung");break;
+            case "refused":s.append(String.format(java.util.Locale.ROOT,"abgelehnt (NRC 0x%02X)",line.optInt("nrc")));break;default:s.append("noch nichts");}
+        if(!replay&&!observed.equals("never")&&line.has("observed_age_ms"))s.append(" (vor ").append(ageText(line.optLong("observed_age_ms"))).append(")");
+        s.append(" · App nimmt an: ");
+        switch(assumed){case "extended":s.append("erweitert");break;case "unconfirmed":s.append("unbestätigt · unsicher");break;default:s.append("Standard-Sitzung");}
+        if("return_unconfirmed".equals(line.optString("isolation")))s.append(" · isoliert: Rückkehr zur Standard-Sitzung nicht bestätigt, keine Messung");
+        if(line.has("refused_code")||"refused".equals(standing))s.append(String.format(java.util.Locale.ROOT," · in diesem Lauf abgelehnt (NRC 0x%02X), keine weitere Anforderung",line.optInt("refused_code",line.optInt("nrc"))));
+        else if("retry".equals(standing))s.append(" · neuer Versuch in ").append(ageText(line.optLong("wait_ms")));
+        else if("cool_down".equals(standing))s.append(" · Pause, neuer Versuch in ").append(ageText(line.optLong("wait_ms")));
+        if(line.optBoolean("capacity_limited"))s.append(" · wartet: höchstens 3 Sitzungen gleichzeitig");
+        if(line.optBoolean("closing"))s.append(" · wird zurückgesetzt");
+        if(line.has("close_confirmed"))s.append(line.optBoolean("close_confirmed")?" · Rückkehr zur Standard-Sitzung bestätigt":" · Rückkehr nicht bestätigt");
+        return s.toString();
     }
     /** Announces a change of the goals in progress once; nothing else is announced, so a driving user is not interrupted. */
     private void announceSmartSet(){
