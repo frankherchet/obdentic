@@ -379,10 +379,26 @@ impl UdsSessionState {
         if entry.is_isolated() && command != UdsSessionCommand::Leave {
             return Err(smart_refusal("the target is isolated".into()));
         }
+        if entry.smart_target.is_none() {
+            entry.smart_target = Some((target.clone(), responder.clone()));
+        }
         let result = session
             .uds_session_command_for(command, target, responder, UdsSessionOwner::Smart, now)
             .await;
-        self.record_smart(&key, command, responder, &result, now);
+        self.record_smart(
+            &key,
+            command,
+            responder,
+            &result,
+            session.last_smart_send().unwrap_or(now),
+        );
+        if command == UdsSessionCommand::Leave
+            && matches!(&result, Err(error) if !error.observations.is_empty() && !error.shared_uncertain)
+        {
+            if let Some(entry) = self.targets.find_mut(&key.0, &key.1) {
+                entry.return_after = session.unanswered_until(target, responder, command);
+            }
+        }
         result
     }
 

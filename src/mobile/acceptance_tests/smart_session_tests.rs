@@ -83,11 +83,12 @@ fn smart_run(core: &mut MobileCore<VirtualAdapter>) {
 
 fn drive() -> Drive {
     let (mut core, probe) = engaged();
+    probe.instant_responses();
     // The production link buffers frames outside a request (REQ-040.4).
     probe.buffer_unsolicited();
     probe.set_did("7E0", 0x11F6, &[0x0B, 0x54], true);
     smart_run(&mut core);
-    let base = Instant::now();
+    let base = probe.clock_now();
     let templates = [SESSION_KEY, SECOND_KEY]
         .iter()
         .map(|key| {
@@ -156,7 +157,9 @@ impl Drive {
 
     fn step(&mut self, ms: u64, needed: Vec<Needed>) -> Value {
         self.sync(ms);
-        self.core.smart_step(self.at(ms), needed).unwrap()
+        self.core
+            .smart_step(self.probe.clock_now(), needed)
+            .unwrap()
     }
 
     /// The requests since the last call as `<header>:<wire>`; header setup lines only track the header.
@@ -1165,9 +1168,8 @@ fn req_040_11_at_most_three_sessions_with_slow_start() {
 fn req_040_11_a_slow_maintenance_cost_refuses_further_sessions() {
     let mut d = drive();
     add_ecus(&d.probe);
-    d.probe.on_command("3E80\r", || {
-        std::thread::sleep(Duration::from_millis(1_100))
-    });
+    d.probe
+        .script("3E80\r", Some("7E0"), Behavior::Delayed(1_100));
     let events = d.pump(2_000, &|d, _| four_targets(d, 2));
     assert_eq!(
         sequence(&events),
@@ -1349,6 +1351,134 @@ fn req_040_7_a_stop_that_cannot_confirm_the_return_keeps_the_assumption_unconfir
     assert_eq!(stopped["data"]["closes"][1]["confirmed"], true);
     assert_eq!(d.entry(0).assumed, Assumed::Unconfirmed);
     assert_eq!(d.entry(1).assumed, Assumed::Default);
+}
+
+// REQ-040.2: setup time must not consume the minimum gap after the actual activation send.
+#[test]
+fn req_040_2_header_setup_delay_does_not_shorten_maintenance_gap() {
+    let mut d = drive();
+    d.probe.script("ATSH 7E0\r", None, Behavior::Delayed(100));
+    d.step(0, engine_held(&d, 0));
+    d.requests();
+    let report = d.step(2_000, engine_held(&d, 2_000));
+    assert_eq!(report["action"], "idle", "{report}");
+    assert!(d.requests().is_empty());
+    let report = d.step(2_099, engine_held(&d, 2_099));
+    assert_eq!(report["action"], "idle", "{report}");
+    let report = d.step(2_100, engine_held(&d, 2_100));
+    assert_eq!(report["action"], "maintain", "{report}");
+    let trace = d.probe.transactions_since(d.mark);
+    let activation = d
+        .probe
+        .transactions()
+        .into_iter()
+        .find(|event| event.wire == "1003\r")
+        .unwrap();
+    let maintenance = trace.iter().find(|event| event.wire == "3E80\r").unwrap();
+    assert_eq!(maintenance.started_ms - activation.started_ms, 2_000);
+}
+
+// REQ-040.2: setup latency does not consume any of the four-second assumption horizon.
+#[test]
+fn req_040_2_horizon_is_measured_from_activation_send_after_setup() {
+    for (time, expected) in [(4_100, "maintain"), (4_101, "activate")] {
+        let mut d = drive();
+        d.probe.script("ATSH 7E0\r", None, Behavior::Delayed(100));
+        d.step(0, engine_held(&d, 0));
+        d.requests();
+        let report = d.step(time, engine_held(&d, time));
+        assert_eq!(report["action"], expected, "{time}: {report}");
+        let trace = d.probe.transactions_since(d.mark);
+        let wires: Vec<&str> = trace.iter().map(|event| event.wire.as_str()).collect();
+        if expected == "maintain" {
+            assert_eq!(wires, ["3E80\r", "ATSH 7E0\r", "ATCRA 7E8\r"]);
+        } else {
+            assert_eq!(wires, ["1003\r"]);
+        }
+        assert_eq!(trace[0].started_ms - d.base_ms, time);
+    }
+}
+
+// REQ-040.4: a suppressed keepalive is not selected again until its late window has ended.
+#[test]
+fn req_040_4_maintenance_waits_for_delayed_completion_window() {
+    let mut d = drive();
+    d.step(0, engine_held(&d, 0));
+    d.probe
+        .script("3E80\r", Some("7E0"), Behavior::Delayed(500));
+    assert_eq!(d.step(2_000, engine_held(&d, 2_000))["action"], "maintain");
+    d.requests();
+    let early = d.step(4_000, engine_held(&d, 4_000));
+    assert_eq!(early["action"], "idle", "{early}");
+    assert_eq!(early["next_wake_ms"], 500);
+    assert!(d.requests().is_empty());
+    assert_eq!(d.step(4_500, engine_held(&d, 4_500))["action"], "maintain");
+    assert_eq!(d.requests(), ["7E0:3E80"]);
+}
+
+// REQ-040.5/.6: stopping cannot erase a failed return and permit a fresh activation.
+#[test]
+fn req_040_6_restart_finishes_failed_stop_return_before_activation() {
+    let mut d = drive();
+    d.step(0, engine_held(&d, 0));
+    d.requests();
+    d.probe
+        .script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let stopped = run(&mut d.core, "smart.session.stop", "");
+    assert_eq!(stopped["data"]["closes"][0]["confirmed"], false);
+    assert_eq!(d.requests(), ["7E0:1001"]);
+    assert_eq!(run(&mut d.core, "smart.session.start", "")["ok"], true);
+    let report = d.step(3_000, engine_held(&d, 3_000));
+    assert_eq!(report["action"], "close", "{report}");
+    assert_eq!(d.requests(), ["7E0:1001"]);
+}
+
+// REQ-040.6: a second failed return after stop isolates the ECU across the next Smart run.
+#[test]
+fn req_040_6_failed_stop_return_isolated_after_second_attempt_across_restart() {
+    let mut d = drive();
+    d.step(0, engine_held(&d, 0));
+    d.probe
+        .script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    run(&mut d.core, "smart.session.stop", "");
+    d.requests();
+    assert_eq!(run(&mut d.core, "smart.session.start", "")["ok"], true);
+    let early = d.step(1_999, engine_held(&d, 1_999));
+    assert_ne!(early["action"], "activate");
+    assert!(d.requests().is_empty());
+    d.probe
+        .script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let second = d.step(2_000, engine_held(&d, 2_000));
+    assert_eq!(second["action"], "close", "{second}");
+    assert_eq!(d.requests(), ["7E0:1001"]);
+    assert_eq!(d.entry(0).isolation, Isolation::ReturnUnconfirmed);
+    run(&mut d.core, "smart.session.stop", "");
+    assert_eq!(run(&mut d.core, "smart.session.start", "")["ok"], true);
+    let report = d.step(3_000, engine_held(&d, 3_000));
+    assert_ne!(report["action"], "activate");
+    assert!(!d
+        .requests()
+        .iter()
+        .any(|request| request.ends_with(":1003")));
+}
+
+// REQ-040.5/.6: starting a new Smart run cannot discard a failed conflict cleanup.
+#[test]
+fn req_040_6_new_run_retains_failed_conflict_return() {
+    let mut d = drive();
+    d.step(0, engine_held(&d, 0));
+    d.probe
+        .script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let restarted = run(&mut d.core, "smart.plan.start", r#"{"unsupported":[]}"#);
+    assert_eq!(restarted["smart_session"]["closes"][0]["confirmed"], false);
+    d.requests();
+    assert_eq!(run(&mut d.core, "smart.session.start", "")["ok"], true);
+    let early = d.step(1_999, engine_held(&d, 1_999));
+    assert_ne!(early["action"], "activate");
+    assert!(d.requests().is_empty());
+    let close = d.step(2_000, engine_held(&d, 2_000));
+    assert_eq!(close["action"], "close", "{close}");
+    assert_eq!(d.requests(), ["7E0:1001"]);
 }
 
 // REQ-040.7, REQ-036.1: other functional work ends Smart before it runs: `10 01` first, then the work.

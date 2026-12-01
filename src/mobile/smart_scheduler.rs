@@ -117,6 +117,8 @@ pub(crate) struct Slot {
     closing: Option<Closing>,
     /// Nothing is sent to the target before this instant (a refused request that sent nothing).
     held_until: Option<Instant>,
+    /// A suppressed tester-present answer may still arrive until this instant.
+    maintain_after: Option<Instant>,
     /// A signal that stayed unanswered is not repeated inside the late window.
     read_after: HashMap<String, Instant>,
     isolated_closes: u8,
@@ -136,6 +138,7 @@ impl Slot {
             unanswered: 0,
             closing: None,
             held_until: None,
+            maintain_after: None,
             read_after: HashMap::new(),
             isolated_closes: 0,
             isolated_next: None,
@@ -258,6 +261,14 @@ impl Scheduler {
         &mut self.slots[index]
     }
 
+    pub(crate) fn pending_return(&mut self, key: &Key, now: Instant) {
+        self.slot(key).closing = Some(Closing {
+            then: Then::Idle,
+            attempts: 1,
+            at: now,
+        });
+    }
+
     fn mean_cost(&self) -> Option<Duration> {
         let count = u32::try_from(self.costs.len())
             .ok()
@@ -371,7 +382,11 @@ impl Scheduler {
         // session is admitted only within the limit and the maintenance budget.
         let mut candidates: Vec<(u8, usize)> = Vec::new();
         let mut reverify: Vec<(u8, usize)> = Vec::new();
+        let pending_close = self.slots.iter().any(|slot| slot.closing.is_some());
         for (index, slot) in self.slots.iter().enumerate() {
+            if pending_close {
+                continue;
+            }
             let Some(wanted) = demanded(&slot.key).filter(|wanted| wanted.needs_session()) else {
                 continue;
             };
@@ -544,12 +559,17 @@ impl Scheduler {
         if entry.is_isolated() || entry.assumed_at(now) != Assumed::Extended {
             return None;
         }
-        Some(entry.maintained_at? + MAINTENANCE_PERIOD)
+        let due = entry.maintained_at? + MAINTENANCE_PERIOD;
+        Some(slot.maintain_after.map_or(due, |after| due.max(after)))
     }
 
     /// Nothing was sent (the transport refused the request): try the target again after the late window.
     pub(crate) fn skipped(&mut self, key: &Key, now: Instant) {
         self.slot(key).held_until = Some(now + REPEAT_WINDOW);
+    }
+
+    pub(crate) fn maintained(&mut self, key: &Key, at: Instant) {
+        self.slot(key).maintain_after = Some(at + REPEAT_WINDOW);
     }
 
     /// A positive `50 03`. The failure sequence stays: only a qualifying read resets it.

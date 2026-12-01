@@ -93,6 +93,11 @@ pub(crate) struct SessionEntry {
     pub(crate) maintained_at: Option<Instant>,
     pub(crate) isolation: Isolation,
     return_failures: u8,
+    pub(crate) smart_target: Option<(
+        crate::topology::RequestTarget,
+        crate::elm::ResponderIdentity,
+    )>,
+    pub(crate) return_after: Option<Instant>,
 }
 
 impl SessionEntry {
@@ -107,6 +112,8 @@ impl SessionEntry {
             maintained_at: None,
             isolation: Isolation::Open,
             return_failures: 0,
+            smart_target: None,
+            return_after: None,
         }
     }
 
@@ -123,6 +130,10 @@ impl SessionEntry {
 
     pub(crate) fn is_isolated(&self) -> bool {
         self.isolation != Isolation::Open
+    }
+
+    pub(crate) fn return_pending(&self) -> bool {
+        self.owner == Owner::Smart && self.return_failures > 0 && !self.is_isolated()
     }
 
     /// The assumption after the 4 s horizon: an overdue extended session is unconfirmed (REQ-040.2).
@@ -154,6 +165,7 @@ impl SessionEntry {
         self.observed_at = Some(Instant::now());
         self.assumed = Assumed::Default;
         self.return_failures = 0;
+        self.return_after = None;
         self.isolation = Isolation::Open;
     }
 

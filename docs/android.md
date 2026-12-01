@@ -289,6 +289,12 @@ every assumed session with `10 01`; an uncertain link stops all traffic. The And
 these actions yet: wiring, display and recording are the next slice (#396), so the app still stays in the
 default session during Smart analysis.
 
+Unconfirmed returns remain pending across stops and new runs: the second `10 01` waits for the late-response
+window and precedes any new activation; a second failure isolates the target. Maintenance and the four-second
+assumption horizon use the actual request send time after header setup. The repeat guard and late-frame
+classifier share the completion-based deadline after resynchronisation. The simulated transport uses the same
+monotonic clock for these boundaries; no hardware timing is inferred from it.
+
 A reading counts toward every goal context whose condition holds at its own time and always toward
 the baseline: the service writes one `coverage.fact` per context and a `coverage.context_end` when a
 goal's contiguous interval ends. Missing, stale (older than 10 s), rejected or unanswered readings

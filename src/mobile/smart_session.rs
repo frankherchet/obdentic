@@ -81,7 +81,9 @@ fn target_json(key: &Key) -> Value {
 }
 
 fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+    let rounded =
+        duration.as_millis() + u128::from(!duration.subsec_nanos().is_multiple_of(1_000_000));
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 fn silent(observations: &[crate::elm::ResponseObservation]) -> bool {
@@ -105,6 +107,12 @@ struct Executed {
 }
 
 impl<E: Exchange> MobileCore<E> {
+    fn smart_now(&self) -> Instant {
+        self.session
+            .as_ref()
+            .map_or_else(Instant::now, |session| session.clock_now())
+    }
+
     /// The closed `smart.session.*` actions.
     pub(super) fn smart_session_action(
         &mut self,
@@ -114,7 +122,7 @@ impl<E: Exchange> MobileCore<E> {
         match action {
             "start" => self.smart_session_start(),
             "step" => {
-                let now = Instant::now();
+                let now = self.smart_now();
                 let argument: Value = if argument.trim().is_empty() {
                     Value::Null
                 } else {
@@ -147,7 +155,7 @@ impl<E: Exchange> MobileCore<E> {
                     _ => return Err("unknown stop reason".into()),
                 };
                 match self.smart_sessions {
-                    Some(_) => Ok(self.end_smart(reason, Instant::now())),
+                    Some(_) => Ok(self.end_smart(reason, self.smart_now())),
                     None => Err("no Smart session scheduler is running".into()),
                 }
             }
@@ -181,7 +189,23 @@ impl<E: Exchange> MobileCore<E> {
             .ok_or("session unavailable")?
             .ensure_safe()?;
         self.engine_target()?;
-        self.smart_sessions = Some(SmartSessions::default());
+        let mut smart = SmartSessions::default();
+        let now = self.smart_now();
+        for entry in self
+            .uds
+            .targets
+            .iter()
+            .filter(|entry| entry.return_pending())
+        {
+            if let Some(target) = &entry.smart_target {
+                let key = (entry.target.clone(), entry.responder.clone());
+                smart
+                    .scheduler
+                    .pending_return(&key, entry.return_after.unwrap_or(now).max(now));
+                smart.targets.insert(key, target.clone());
+            }
+        }
+        self.smart_sessions = Some(smart);
         Ok(json!({"running":true,"max_sessions":MAX_SESSIONS}))
     }
 
@@ -455,7 +479,7 @@ impl<E: Exchange> MobileCore<E> {
             _ => return None,
         };
         self.smart_sessions.as_ref()?;
-        Some(self.end_smart(reason, Instant::now()))
+        Some(self.end_smart(reason, self.smart_now()))
     }
 }
 
@@ -486,11 +510,14 @@ async fn execute<E: Exchange>(
             done.action = action;
             done.key = Some(key.clone());
             let (target, responder) = smart.targets[key].clone();
-            let started = Instant::now();
+            let started = session.clock_now();
             let result = uds
                 .smart_command(session, command, &target, &responder, now)
                 .await;
-            let cost = started.elapsed();
+            let cost = session.clock_now().saturating_duration_since(started);
+            let completed = session
+                .last_unanswered_at()
+                .unwrap_or_else(|| session.clock_now());
             let scheduler = &mut smart.scheduler;
             match result {
                 Ok(_) => {
@@ -498,7 +525,10 @@ async fn execute<E: Exchange>(
                     match command {
                         UdsSessionCommand::Enter => scheduler.entered(key),
                         UdsSessionCommand::Leave => scheduler.closed(key, now, &mut uds.targets),
-                        UdsSessionCommand::TesterPresent => scheduler.cost(cost),
+                        UdsSessionCommand::TesterPresent => {
+                            scheduler.cost(cost);
+                            scheduler.maintained(key, completed);
+                        }
                     }
                 }
                 Err(error) => {
@@ -515,12 +545,12 @@ async fn execute<E: Exchange>(
                             match expected_negative_response(0x10, &error.observations, &responder)
                             {
                                 Some(nrc) => scheduler.activation_refused(key, nrc, now),
-                                None => scheduler.activation_unconfirmed(key, now),
+                                None => scheduler.activation_unconfirmed(key, completed),
                             }
                         }
                         UdsSessionCommand::Leave => scheduler.close_failed(
                             key,
-                            now,
+                            completed,
                             silent(&error.observations),
                             &uds.targets,
                         ),
@@ -546,11 +576,14 @@ async fn execute<E: Exchange>(
             let known = &smart.known[&(key.clone(), signal.clone())];
             let definition = known.definition.clone();
             let did = definition.operation().did();
-            let started = Instant::now();
+            let started = session.clock_now();
             let result = uds
                 .smart_read(session, &definition, &target, &responder, now)
                 .await;
-            let cost = started.elapsed();
+            let cost = session.clock_now().saturating_duration_since(started);
+            let completed = session
+                .last_unanswered_at()
+                .unwrap_or_else(|| session.clock_now());
             let scheduler = &mut smart.scheduler;
             let classified = match &result {
                 Ok(evidence) => match evidence.payload.as_slice() {
@@ -579,7 +612,7 @@ async fn execute<E: Exchange>(
             };
             match classified {
                 Some(read) => {
-                    let note = scheduler.read(key, signal, read, now, cost, &mut uds.targets);
+                    let note = scheduler.read(key, signal, read, completed, cost, &mut uds.targets);
                     done.effect = Some(note.effect);
                     done.resolved = note.resolved;
                     done.ok = read == ReadResult::Positive;

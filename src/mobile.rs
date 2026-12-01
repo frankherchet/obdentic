@@ -43,6 +43,11 @@ pub enum Exchanged {
 pub trait Exchange: Send {
     fn exchange(&mut self, command: &str, timeout: Duration) -> Result<String, String>;
 
+    /// Monotonic time at the transport boundary.
+    fn clock_now(&self) -> Instant {
+        Instant::now()
+    }
+
     /// Atomically under the platform's link lock: return the frames buffered since the last response without
     /// sending, or send and await the response. Transports that never buffer such frames keep the default.
     fn try_exchange(&mut self, command: &str, timeout: Duration) -> Result<Exchanged, String> {
@@ -78,15 +83,17 @@ impl LateAnswer {
 struct PlatformExchange<E> {
     link: E,
     late: Vec<LateAnswer>,
+    last_send_at: Option<Instant>,
     /// Latched by an unattributable frame; only a new connection (a new `PlatformExchange`) clears it.
     uncertain: bool,
 }
 
-impl<E> PlatformExchange<E> {
+impl<E: Exchange> PlatformExchange<E> {
     fn new(link: E) -> Self {
         Self {
             link,
             late: Vec::new(),
+            last_send_at: None,
             uncertain: false,
         }
     }
@@ -95,7 +102,7 @@ impl<E> PlatformExchange<E> {
     /// answer keeps its request expected. Anything else (foreign, truncated, ambiguous or unexpected) is not
     /// attributable.
     fn discard_late(&mut self, frames: &str) -> bool {
-        let now = Instant::now();
+        let now = self.link.clock_now();
         self.late.retain(|late| now < late.until);
         let Ok(responses) = crate::elm::normalize_isotp_responses(frames, "", "late", false) else {
             return false;
@@ -136,8 +143,12 @@ impl<E: Exchange> ElmExchange for PlatformExchange<E> {
             if self.uncertain {
                 return Err(TransportFailure::Unattributed(String::new()).into());
             }
+            let sent_at = self.link.clock_now();
             match self.link.try_exchange(command, timeout) {
-                Ok(Exchanged::Response(response)) => return Ok(response),
+                Ok(Exchanged::Response(response)) => {
+                    self.last_send_at = Some(sent_at);
+                    return Ok(response);
+                }
                 // Discarded late answers were recorded by the platform; retry the unsent command.
                 Ok(Exchanged::Unsolicited(frames)) if self.discard_late(&frames) => {}
                 Ok(Exchanged::Unsolicited(frames)) => {
@@ -149,13 +160,23 @@ impl<E: Exchange> ElmExchange for PlatformExchange<E> {
         }
     }
 
-    fn expect_late_answer(&mut self, responder: &str, sid: u8, positive: &[u8]) {
+    fn clock_now(&self) -> Instant {
+        self.link.clock_now()
+    }
+
+    fn last_send_at(&self) -> Option<Instant> {
+        self.last_send_at
+    }
+
+    fn expect_late_answer(&mut self, responder: &str, sid: u8, positive: &[u8]) -> Instant {
+        let at = self.link.clock_now();
         self.late.push(LateAnswer {
             responder: responder.to_owned(),
             sid,
             positive: positive.to_vec(),
-            until: Instant::now() + LATE_ANSWER_WINDOW,
+            until: at + LATE_ANSWER_WINDOW,
         });
+        at
     }
 
     fn transport_uncertain(&self) -> bool {

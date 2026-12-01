@@ -46,6 +46,8 @@ pub(super) struct Trace {
 /// A scripted adapter misbehavior that replaces the model's answer for one request.
 #[derive(Clone)]
 pub(super) enum Behavior {
+    /// Immediate fixture response (or the default model latency outside Smart timing tests).
+    Reply(Vec<String>),
     /// Raw adapter lines with their arrival time (ms after the request) and the time the prompt `>` arrives
     /// (`None`: never). Lines and prompt later than the request timeout are late: the exchange fails with a
     /// timeout and the late lines stay in the stale buffer.
@@ -55,13 +57,14 @@ pub(super) enum Behavior {
     },
     /// The BLE link drops while the request is pending; the model's reply becomes an orphan.
     Disconnect,
+    /// The normal model response after a specified delay.
+    Delayed(u64),
 }
 
 impl Behavior {
     /// Lines arrive at 5 ms, the prompt at 10 ms.
     pub(super) fn reply(lines: &[&str]) -> Self {
-        let timed: Vec<(u64, &str)> = lines.iter().map(|line| (5, *line)).collect();
-        Self::timed(&timed, Some(10))
+        Self::Reply(lines.iter().map(|line| (*line).to_owned()).collect())
     }
 
     pub(super) fn timed(lines: &[(u64, &str)], prompt_at: Option<u64>) -> Self {
@@ -127,6 +130,14 @@ impl TraceProbe {
         self.sim.lock().unwrap().now
     }
 
+    pub(super) fn instant_responses(&self) {
+        self.sim.lock().unwrap().instant_responses = true;
+    }
+
+    pub(super) fn clock_now(&self) -> Instant {
+        let sim = self.sim.lock().unwrap();
+        sim.origin + Duration::from_millis(sim.now)
+    }
     /// Idle virtual time (no sleeping).
     pub(super) fn advance_ms(&self, ms: u64) {
         self.sim.lock().unwrap().now += ms;
@@ -256,6 +267,11 @@ pub(super) struct VirtualAdapter {
 }
 
 impl Exchange for VirtualAdapter {
+    fn clock_now(&self) -> Instant {
+        let sim = self.sim.lock().unwrap();
+        sim.origin + Duration::from_millis(sim.now)
+    }
+
     fn exchange(&mut self, command: &str, timeout: Duration) -> Result<String, String> {
         struct Leave<'a>(&'a AtomicUsize);
         impl Drop for Leave<'_> {
@@ -529,7 +545,9 @@ fn parse_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 struct Sim {
+    origin: Instant,
     now: u64,
+    instant_responses: bool,
     traces: Vec<Trace>,
     ecus: Vec<VEcu>,
     scripts: Vec<(String, Option<String>, Behavior)>,
@@ -556,7 +574,9 @@ struct Sim {
 impl Sim {
     fn new() -> Self {
         let mut sim = Self {
+            origin: Instant::now(),
             now: 0,
+            instant_responses: false,
             traces: Vec::new(),
             ecus: vec![VEcu::engine()],
             scripts: Vec::new(),
@@ -625,6 +645,21 @@ impl Sim {
         }
         let (lines, prompt_at): (Vec<(u64, String)>, Option<u64>) = match self.take_script(command)
         {
+            Some(Behavior::Reply(lines)) => {
+                let delay = if self.instant_responses { 0 } else { 10 };
+                let arrival = if self.instant_responses { 0 } else { 5 };
+                (
+                    lines.into_iter().map(|line| (arrival, line)).collect(),
+                    Some(delay),
+                )
+            }
+            Some(Behavior::Delayed(delay)) => {
+                let (model, _) = self.model(command);
+                (
+                    model.into_iter().map(|line| (delay, line)).collect(),
+                    Some(delay),
+                )
+            }
             Some(Behavior::Lines { lines, prompt_at }) => (lines, prompt_at),
             Some(Behavior::Disconnect) => {
                 let (model, _) = self.model(command);
@@ -639,6 +674,7 @@ impl Sim {
             }
             None => {
                 let (model, latency) = self.model(command);
+                let latency = if self.instant_responses { 0 } else { latency };
                 (
                     model.into_iter().map(|line| (latency, line)).collect(),
                     Some(latency),
@@ -989,12 +1025,13 @@ fn smart_reg(
     command: crate::elm::UdsSessionCommand,
 ) -> Result<crate::elm::ReadEvidence, crate::elm::SessionCommandError> {
     let (target, responder) = core.engine_target().unwrap();
+    let now = core.session.as_ref().unwrap().clock_now();
     core.runtime.block_on(core.uds.smart_command(
         core.session.as_mut().unwrap(),
         command,
         &target,
         &responder,
-        Instant::now(),
+        now,
     ))
 }
 
@@ -1285,6 +1322,67 @@ fn req_040_4_smart_silent_did_resynchronises_and_discards_late_answer() {
         probe.wires_since(mark).is_empty(),
         "same DID not repeated in the late window"
     );
+}
+
+// REQ-040.4: a delayed reply and resynchronisation cannot consume the late-answer window.
+#[test]
+fn req_040_4_repeat_window_begins_after_delayed_completion() {
+    use crate::elm::UdsSessionCommand::Enter;
+    let (mut core, probe) = engaged();
+    probe.buffer_unsolicited();
+    probe.script("ATSH 7E0\r", None, Behavior::Delayed(0));
+    probe.script("ATSH 7E0\r", None, Behavior::Delayed(250));
+    probe.script(
+        "1003\r",
+        Some("7E0"),
+        Behavior::timed(&[(100, "NO DATA")], Some(100)),
+    );
+    let (target, responder) = core.engine_target().unwrap();
+    let start = probe.clock_now();
+    let first = core.runtime.block_on(core.uds.smart_command(
+        core.session.as_mut().unwrap(),
+        Enter,
+        &target,
+        &responder,
+        start,
+    ));
+    assert!(first.is_err());
+    let completed = probe.now_ms();
+    probe.arrive(&["7E8 06 50 03 00 32 01 F4"]);
+    assert!(smart(&mut core, crate::elm::UdsSessionCommand::Leave).is_ok());
+    assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
+    probe.advance_ms(completed + 1_999 - probe.now_ms());
+    let mark = probe.len();
+    let repeat = core.runtime.block_on(core.uds.smart_command(
+        core.session.as_mut().unwrap(),
+        Enter,
+        &target,
+        &responder,
+        probe.clock_now(),
+    ));
+    assert!(repeat.is_err(), "premature repeat was accepted");
+    assert!(
+        probe.wires_since(mark).is_empty(),
+        "premature repeat was sent"
+    );
+    probe.advance_ms(1);
+    let repeat = core.runtime.block_on(core.uds.smart_command(
+        core.session.as_mut().unwrap(),
+        Enter,
+        &target,
+        &responder,
+        probe.clock_now(),
+    ));
+    assert!(repeat.is_ok(), "{repeat:?}");
+    let trace = probe.transactions_since(mark);
+    assert_eq!(
+        trace
+            .iter()
+            .map(|event| event.wire.as_str())
+            .collect::<Vec<_>>(),
+        ["1003\r"]
+    );
+    assert_eq!(trace[0].started_ms, completed + 2_000);
 }
 
 // REQ-040.12: the manual and the Smart owner never hold sessions at the same time.
@@ -1594,12 +1692,13 @@ fn smart_second(
         RequestAddress::new("elm-header", "7E1"),
     );
     let responder = crate::elm::ResponderIdentity::ElmHeader("7E9".into());
+    let now = core.session.as_ref().unwrap().clock_now();
     core.runtime.block_on(core.uds.smart_command(
         core.session.as_mut().unwrap(),
         command,
         &target,
         &responder,
-        Instant::now(),
+        now,
     ))
 }
 
@@ -1618,7 +1717,7 @@ fn req_040_6_isolating_one_target_leaves_the_other_maintained() {
     probe.script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
     assert!(smart_reg(&mut core, Leave).is_err());
     assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
-    std::thread::sleep(Duration::from_millis(2100));
+    probe.advance_ms(2_000);
     assert!(smart_reg(&mut core, Leave).is_err());
     assert_eq!(core.uds.targets[0].isolation, Isolation::ReturnUnconfirmed);
     assert_eq!(core.uds.targets[0].assumed, Assumed::Unconfirmed);
@@ -1634,7 +1733,7 @@ fn req_040_6_isolating_one_target_leaves_the_other_maintained() {
     assert_eq!(core.uds.targets[1].assumed, Assumed::Extended);
     assert!(core.session.as_ref().unwrap().ensure_safe().is_ok());
     // Only a confirmed 50 01 clears the isolation (a close is still allowed; the late window passes first).
-    std::thread::sleep(Duration::from_millis(2100));
+    probe.advance_ms(2_000);
     smart_reg(&mut core, Leave).unwrap();
     assert_eq!(core.uds.targets[0].isolation, Isolation::Open);
     assert_eq!(core.uds.targets[0].observed, Observed::Default);
