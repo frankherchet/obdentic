@@ -87,11 +87,21 @@ pub(crate) trait ElmExchange: Send {
         command_timeout: Duration,
     ) -> impl Future<Output = Result<String, ExchangeError>> + Send;
 
+    fn clock_now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn last_send_at(&self) -> Option<Instant> {
+        None
+    }
+
     /// REQ-040.4: a Smart request from `responder` with service `sid` stayed unanswered; its answer may still
     /// arrive outside any request for 2 s and is then discarded once, but only as `positive` (the exact
     /// positive echo, empty when a positive answer is not expected) or `7F sid xx`. Transports that never
     /// deliver frames outside a request ignore this.
-    fn expect_late_answer(&mut self, _responder: &str, _sid: u8, _positive: &[u8]) {}
+    fn expect_late_answer(&mut self, _responder: &str, _sid: u8, _positive: &[u8]) -> Instant {
+        self.clock_now()
+    }
 
     /// REQ-040.6: true once the transport received frames it could not attribute; it sends nothing until a new
     /// connection replaces it.
@@ -849,6 +859,8 @@ pub(crate) struct ElmSession<E> {
     configured_target: Option<TargetKey>,
     unanswered: Vec<(TargetKey, UdsSessionCommand, Instant)>,
     unanswered_dids: Vec<(TargetKey, u16, Instant)>,
+    last_smart_send: Option<Instant>,
+    last_unanswered_at: Option<Instant>,
     shared_unsafe: bool,
 }
 
@@ -900,6 +912,8 @@ where
             configured_target: None,
             unanswered: Vec::new(),
             unanswered_dids: Vec::new(),
+            last_smart_send: None,
+            last_unanswered_at: None,
             shared_unsafe: false,
         }
     }
@@ -914,6 +928,31 @@ where
 
     pub(crate) fn exchange_mut(&mut self) -> &mut E {
         &mut self.exchange
+    }
+
+    pub(crate) fn last_smart_send(&self) -> Option<Instant> {
+        self.last_smart_send
+    }
+
+    pub(crate) fn unanswered_until(
+        &self,
+        target: &RequestTarget,
+        responder: &ResponderIdentity,
+        command: UdsSessionCommand,
+    ) -> Option<Instant> {
+        let key = target_key(target, responder);
+        self.unanswered
+            .iter()
+            .find(|(previous, request, _)| *previous == key && *request == command)
+            .map(|(_, _, at)| *at + Duration::from_secs(2))
+    }
+
+    pub(crate) fn last_unanswered_at(&self) -> Option<Instant> {
+        self.last_unanswered_at
+    }
+
+    pub(crate) fn clock_now(&self) -> Instant {
+        self.exchange.clock_now()
     }
     fn transport_uncertain(&self) -> bool {
         self.shared_unsafe || self.exchange.transport_uncertain()
@@ -1137,8 +1176,14 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
     ) -> Result<ReadEvidence, SessionCommandError> {
-        self.uds_session_command_for(command, target, expected, UdsSessionOwner::Manual)
-            .await
+        self.uds_session_command_for(
+            command,
+            target,
+            expected,
+            UdsSessionOwner::Manual,
+            Instant::now(),
+        )
+        .await
     }
 
     pub(crate) async fn uds_session_command_for(
@@ -1147,7 +1192,10 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
         owner: UdsSessionOwner,
+        now: Instant,
     ) -> Result<ReadEvidence, SessionCommandError> {
+        self.last_smart_send = None;
+        self.last_unanswered_at = None;
         if self.transport_uncertain() {
             return Err(SessionCommandError {
                 error: "shared transport is uncertain; reconnect required".into(),
@@ -1158,7 +1206,7 @@ where
         self.functional_dirty = true;
         let key = target_key(target, expected);
         if owner == UdsSessionOwner::Smart {
-            let now = Instant::now();
+            // The caller's clock, so a window is tested without waiting (REQ-040.4).
             self.unanswered
                 .retain(|(_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
             if self
@@ -1191,20 +1239,23 @@ where
             UdsSessionCommand::Leave => ("1001\r", [0x50, 0x01]),
             UdsSessionCommand::TesterPresent => ("3E80\r", [0x7E, 0x00]),
         };
-        let response = self
-            .exchange
-            .exchange(wire, COMMAND_TIMEOUT)
-            .await
-            .map_err(|error| {
-                self.configured_target = None;
-                self.shared_unsafe = owner == UdsSessionOwner::Smart;
-                SessionCommandError {
-                    error: error.to_string(),
-                    observations: Vec::new(),
-                    shared_uncertain: owner == UdsSessionOwner::Smart
-                        || self.exchange.transport_uncertain(),
-                }
-            })?;
+        if owner == UdsSessionOwner::Smart {
+            self.last_smart_send = Some(self.exchange.clock_now());
+        }
+        let response = self.exchange.exchange(wire, COMMAND_TIMEOUT).await;
+        if owner == UdsSessionOwner::Smart && response.is_ok() {
+            self.last_smart_send = self.exchange.last_send_at().or(self.last_smart_send);
+        }
+        let response = response.map_err(|error| {
+            self.configured_target = None;
+            self.shared_unsafe = owner == UdsSessionOwner::Smart;
+            SessionCommandError {
+                error: error.to_string(),
+                observations: Vec::new(),
+                shared_uncertain: owner == UdsSessionOwner::Smart
+                    || self.exchange.transport_uncertain(),
+            }
+        })?;
         let responses = normalize_isotp_responses(&response, wire.trim(), "UDS session", false)
             .map_err(|error| {
                 self.shared_unsafe = owner == UdsSessionOwner::Smart;
@@ -1256,13 +1307,14 @@ where
         if command == UdsSessionCommand::TesterPresent && silent {
             if owner == UdsSessionOwner::Smart {
                 self.resynchronise_session_target(target, expected).await?;
-                self.unanswered
-                    .push((target_key(target, expected), command, Instant::now()));
-                self.exchange.expect_late_answer(
+                let at = self.exchange.expect_late_answer(
                     expected.as_str(),
                     command.service(),
                     command.positive_prefix(),
                 );
+                self.last_unanswered_at = Some(at);
+                self.unanswered
+                    .push((target_key(target, expected), command, at));
             }
             return Ok(ReadEvidence {
                 payload: Vec::new(),
@@ -1314,13 +1366,14 @@ where
         }
         if owner == UdsSessionOwner::Smart && final_response.is_none() {
             self.resynchronise_session_target(target, expected).await?;
-            self.unanswered
-                .push((target_key(target, expected), command, Instant::now()));
-            self.exchange.expect_late_answer(
+            let at = self.exchange.expect_late_answer(
                 expected.as_str(),
                 command.service(),
                 command.positive_prefix(),
             );
+            self.last_unanswered_at = Some(at);
+            self.unanswered
+                .push((target_key(target, expected), command, at));
         }
         match final_response {
             Some(payload) if payload.starts_with(&positive) => Ok(ReadEvidence {
@@ -1366,8 +1419,14 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
-        self.read_knowledge_for(definition, target, expected, UdsSessionOwner::Manual)
-            .await
+        self.read_knowledge_for(
+            definition,
+            target,
+            expected,
+            UdsSessionOwner::Manual,
+            Instant::now(),
+        )
+        .await
     }
 
     pub(crate) async fn read_knowledge_for(
@@ -1376,8 +1435,9 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
         owner: UdsSessionOwner,
+        now: Instant,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
-        self.read_did_once(definition.operation().did(), target, expected, owner)
+        self.read_did_once(definition.operation().did(), target, expected, owner, now)
             .await
     }
 
@@ -1390,6 +1450,7 @@ where
             request.target(),
             request.expected_responder(),
             UdsSessionOwner::Manual,
+            Instant::now(),
         )
         .await
     }
@@ -1400,7 +1461,9 @@ where
         target: &RequestTarget,
         expected: &ResponderIdentity,
         owner: UdsSessionOwner,
+        now: Instant,
     ) -> Result<ReadEvidence, ReadEvidenceError> {
+        self.last_unanswered_at = None;
         self.ensure_safe().map_err(|error| ReadEvidenceError {
             error,
             observations: Vec::new(),
@@ -1408,7 +1471,7 @@ where
         self.functional_dirty = true;
         let key = target_key(target, expected);
         if owner == UdsSessionOwner::Smart {
-            let now = Instant::now();
+            // The caller's clock, so a window is tested without waiting (REQ-040.4).
             self.unanswered_dids
                 .retain(|(_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
             if self
@@ -1515,13 +1578,14 @@ where
                     error: error.error,
                     observations: error.observations,
                 })?;
-            self.unanswered_dids
-                .push((target_key(target, expected), did, Instant::now()));
-            self.exchange.expect_late_answer(
+            let at = self.exchange.expect_late_answer(
                 expected.as_str(),
                 0x22,
                 &[0x62, (did >> 8) as u8, did as u8],
             );
+            self.last_unanswered_at = Some(at);
+            self.unanswered_dids
+                .push((target_key(target, expected), did, at));
             let error = "UDS DID unanswered".to_owned();
             return Err(ReadEvidenceError {
                 observations: vec![responses.observation_for_target(expected, Some(error.clone()))],

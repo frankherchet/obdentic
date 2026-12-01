@@ -1601,3 +1601,4 @@ mod assistant_tests;
 
 mod harness_tests;
 mod harness_transport;
+mod smart_session_tests;

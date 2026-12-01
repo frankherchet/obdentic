@@ -5,6 +5,8 @@ pub mod coverage;
 pub(crate) mod knowledge;
 pub(crate) mod register;
 pub mod report;
+mod smart_scheduler;
+mod smart_session;
 pub(crate) mod uds;
 
 use std::time::{Duration, Instant};
@@ -41,6 +43,11 @@ pub enum Exchanged {
 pub trait Exchange: Send {
     fn exchange(&mut self, command: &str, timeout: Duration) -> Result<String, String>;
 
+    /// Monotonic time at the transport boundary.
+    fn clock_now(&self) -> Instant {
+        Instant::now()
+    }
+
     /// Atomically under the platform's link lock: return the frames buffered since the last response without
     /// sending, or send and await the response. Transports that never buffer such frames keep the default.
     fn try_exchange(&mut self, command: &str, timeout: Duration) -> Result<Exchanged, String> {
@@ -51,8 +58,9 @@ pub trait Exchange: Send {
 #[cfg(test)]
 mod acceptance_tests;
 
-/// How long the answer of an unanswered Smart session request is still expected (REQ-040.4).
-const LATE_ANSWER_WINDOW: Duration = Duration::from_secs(2);
+/// How long the answer of an unanswered Smart session request is still expected (REQ-040.4). The scheduler
+/// uses the same window to suppress repeats, measured from the same completion instant.
+pub(crate) const LATE_ANSWER_WINDOW: Duration = Duration::from_secs(2);
 
 /// An unanswered Smart request whose answer may still arrive outside a request.
 struct LateAnswer {
@@ -76,15 +84,17 @@ impl LateAnswer {
 struct PlatformExchange<E> {
     link: E,
     late: Vec<LateAnswer>,
+    last_send_at: Option<Instant>,
     /// Latched by an unattributable frame; only a new connection (a new `PlatformExchange`) clears it.
     uncertain: bool,
 }
 
-impl<E> PlatformExchange<E> {
+impl<E: Exchange> PlatformExchange<E> {
     fn new(link: E) -> Self {
         Self {
             link,
             late: Vec::new(),
+            last_send_at: None,
             uncertain: false,
         }
     }
@@ -93,7 +103,7 @@ impl<E> PlatformExchange<E> {
     /// answer keeps its request expected. Anything else (foreign, truncated, ambiguous or unexpected) is not
     /// attributable.
     fn discard_late(&mut self, frames: &str) -> bool {
-        let now = Instant::now();
+        let now = self.link.clock_now();
         self.late.retain(|late| now < late.until);
         let Ok(responses) = crate::elm::normalize_isotp_responses(frames, "", "late", false) else {
             return false;
@@ -134,8 +144,12 @@ impl<E: Exchange> ElmExchange for PlatformExchange<E> {
             if self.uncertain {
                 return Err(TransportFailure::Unattributed(String::new()).into());
             }
+            let sent_at = self.link.clock_now();
             match self.link.try_exchange(command, timeout) {
-                Ok(Exchanged::Response(response)) => return Ok(response),
+                Ok(Exchanged::Response(response)) => {
+                    self.last_send_at = Some(sent_at);
+                    return Ok(response);
+                }
                 // Discarded late answers were recorded by the platform; retry the unsent command.
                 Ok(Exchanged::Unsolicited(frames)) if self.discard_late(&frames) => {}
                 Ok(Exchanged::Unsolicited(frames)) => {
@@ -147,13 +161,23 @@ impl<E: Exchange> ElmExchange for PlatformExchange<E> {
         }
     }
 
-    fn expect_late_answer(&mut self, responder: &str, sid: u8, positive: &[u8]) {
+    fn clock_now(&self) -> Instant {
+        self.link.clock_now()
+    }
+
+    fn last_send_at(&self) -> Option<Instant> {
+        self.last_send_at
+    }
+
+    fn expect_late_answer(&mut self, responder: &str, sid: u8, positive: &[u8]) -> Instant {
+        let at = self.link.clock_now();
         self.late.push(LateAnswer {
             responder: responder.to_owned(),
             sid,
             positive: positive.to_vec(),
-            until: Instant::now() + LATE_ANSWER_WINDOW,
+            until: at + LATE_ANSWER_WINDOW,
         });
+        at
     }
 
     fn transport_uncertain(&self) -> bool {
@@ -183,6 +207,8 @@ pub struct MobileCore<E> {
     coverage_parts: Vec<coverage::Part>,
     /// REQ-038.6: the live run ledger and the attached vehicle ledger (`coverage.live.*`).
     coverage_live: coverage::live::Live,
+    /// REQ-040: the maintenance-first scheduler of Smart's extended sessions; present only inside a Smart run.
+    smart_sessions: Option<smart_session::SmartSessions>,
 }
 
 impl<E: Exchange> MobileCore<E> {
@@ -203,6 +229,7 @@ impl<E: Exchange> MobileCore<E> {
             assistant: assistant::AssistantState::default(),
             coverage_parts: Vec::new(),
             coverage_live: coverage::live::Live::default(),
+            smart_sessions: None,
         })
     }
 
@@ -210,6 +237,8 @@ impl<E: Exchange> MobileCore<E> {
     /// attempted `uds.disable` and closed its link.
     pub fn on_disconnect(&mut self) {
         self.uds.on_disconnect();
+        // The link is gone: no tester present and no traffic afterwards (REQ-040.7).
+        self.smart_sessions = None;
         self.initialized = false;
         self.engine = None;
         self.vehicle_manufacturer = None;
@@ -221,6 +250,7 @@ impl<E: Exchange> MobileCore<E> {
     /// physical adapter connection.
     pub fn on_reconnect(&mut self) {
         self.uds.on_reconnect();
+        self.smart_sessions = None;
         self.uds_error = None;
         self.initialized = false;
         self.engine = None;
@@ -248,11 +278,14 @@ impl<E: Exchange> MobileCore<E> {
     pub fn execute(&mut self, action: &str, argument: &str) -> String {
         self.failure_evidence.clear();
         let uds_active_before = self.uds.is_active();
+        // REQ-040.7: starting other functional work ends Smart's sessions before it runs.
+        let smart_ended = self.end_smart_for(action);
         let mut result = self.dispatch(action, argument);
         let offline_action = action.starts_with("replay.")
             || action.starts_with("assistant.")
             || action.starts_with("coverage.")
             || action.starts_with("smart.plan.")
+            || action.starts_with("smart.session.")
             || matches!(action, "vin.describe" | "catalog");
         if result.is_err() && self.uds.is_active() && !offline_action {
             let cleanup = self.disable_uds_outcome();
@@ -276,6 +309,9 @@ impl<E: Exchange> MobileCore<E> {
             }
         };
         envelope["uds"] = self.uds_snapshot();
+        if let Some(ended) = smart_ended {
+            envelope["smart_session"] = ended;
+        }
         // REQ-040.6: typed signal that the platform must close the link and reconnect with full initialisation.
         if self
             .session
@@ -314,6 +350,9 @@ impl<E: Exchange> MobileCore<E> {
         }
         if action.starts_with("smart.plan.") {
             return self.coverage_live.plan_act(action, argument);
+        }
+        if let Some(session_action) = action.strip_prefix("smart.session.") {
+            return self.smart_session_action(session_action, argument);
         }
         if action == "coverage.run" {
             return coverage::run_data(argument);
