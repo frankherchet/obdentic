@@ -494,6 +494,10 @@ pub struct Plan {
     pub goals: Vec<GoalStatus>,
     /// Session-flagged signals handed to the extended session slice (REQ-040).
     pub session_targets: Vec<String>,
+    /// The session-flagged signals whose baseline coverage is unfinished: the goals that need a session (REQ-040.5).
+    pub session_wants: Vec<String>,
+    /// Every default-session signal has been attempted once (REQ-040.5: sessions are activated only after that).
+    pub first_pass_done: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -739,6 +743,8 @@ impl Planner {
                 events,
                 goals: Vec::new(),
                 session_targets,
+                session_wants: Vec::new(),
+                first_pass_done: false,
             };
         }
         self.step += 1;
@@ -943,6 +949,8 @@ impl Planner {
             selection,
             events,
             goals: statuses,
+            session_wants: self.session_wants(ledger),
+            first_pass_done: self.first_pass_done(),
             session_targets,
         }
     }
@@ -980,6 +988,29 @@ impl Planner {
             .filter(|entry| entry.source == Source::SessionFlagged)
             .map(|entry| entry.signal_key.clone())
             .collect()
+    }
+
+    /// REQ-040.1/.5: session-flagged signals whose baseline coverage is not complete yet.
+    fn session_wants(&self, ledger: &Ledger) -> Vec<String> {
+        self.session_targets()
+            .into_iter()
+            .filter(|key| {
+                ledger.status(&self.rules, &self.entry_key(key, Goal::Baseline)) != Status::Covered
+            })
+            .collect()
+    }
+
+    /// REQ-040.5: no default-session signal is still waiting for its first attempt.
+    fn first_pass_done(&self) -> bool {
+        self.catalog
+            .values()
+            .filter(|entry| entry.source != Source::SessionFlagged)
+            .all(|entry| {
+                !matches!(
+                    self.availability.get(&entry.signal_key),
+                    Some(Availability::Unchecked)
+                )
+            })
     }
 
     /// Default-session catalog signals that belong to `goal`, regardless of availability.
@@ -1685,6 +1716,53 @@ mod tests {
         assert_eq!(skipped[0].reason, Some(Reason::SessionRestricted));
         // Announced once only.
         assert!(p.plan(secs(1), &Ledger::default()).events.is_empty());
+    }
+
+    // REQ-040.1/.5: the session slice is told which session-flagged signals are still unfinished and whether the
+    // default-session signals have had their first pass.
+    #[test]
+    fn req_040_5_session_wants_follow_the_ledger_and_the_first_pass_follows_default_reads() {
+        let mut catalog = triggers();
+        catalog.push(entry("engine.maf"));
+        catalog.push(CatalogEntry {
+            signal_key: "uds.did.f40d".into(),
+            ecu_target: Some("ecu-1".into()),
+            source: Source::SessionFlagged,
+        });
+        let mut p = Planner::new(catalog, versions()).unwrap();
+        let mut vehicle = Ledger::default();
+        let first = p.plan(secs(0), &vehicle);
+        assert_eq!(first.session_wants, ["uds.did.f40d"]);
+        assert!(!first.first_pass_done);
+        for key in TRIGGER_SIGNALS.iter().copied().chain(["engine.maf"]) {
+            p.record(&ok(key, 1, 1.0));
+        }
+        assert!(p.plan(secs(2), &vehicle).first_pass_done);
+        let mut run = SmartRun::new(goal_rules(), RunId("r".into()), SessionKind::Live);
+        for at in (0..=60).step_by(5) {
+            let fact = Fact {
+                run: RunId("r".into()),
+                wall_clock_unix_ms: at * 1000,
+                offset: secs(at as u64),
+                versions: versions(),
+                identity_confirmed: true,
+                body: FactBody::Reading(Reading {
+                    signal_key: "uds.did.f40d".into(),
+                    context: GoalContext::baseline(),
+                    ecu_target: Some("ecu-1".into()),
+                    session: SessionState::Extended,
+                    outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
+                    implausible: false,
+                    static_identity: false,
+                    evidence: EvidenceRef("e".into()),
+                }),
+            };
+            run.apply(Some(&mut vehicle), &fact).unwrap();
+        }
+        assert!(
+            p.plan(secs(61), &vehicle).session_wants.is_empty(),
+            "a covered session signal needs no session"
+        );
     }
 
     #[test]
