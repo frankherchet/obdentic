@@ -189,14 +189,26 @@ final class RecordingDiagnosisAcceptance {
         execute(context, source, tooMany, false, new Result(0)).expect("tool_limit");
         require(tooMany.requests.size() == 1, "tool cap prevents a follow-up request");
         for (boolean time : new boolean[] {false, true}) {
-            Model stalled = new Model((body, index, events) -> { Thread.sleep(8000); complete(events, message("late")); });
+            Model stalled = new Model((body, index, events) -> {
+                try { Thread.sleep(8000); }
+                catch (InterruptedException stopped) { throw new AgentAuditSession.ModelFailure("cancelled"); }
+                complete(events, message("late"));
+            });
             Result interrupted = new Result(0);
             RecordingDiagnosis pending = new RecordingDiagnosis(context, source, stalled, false, interrupted, time ? 1500 : 60000, 128 * 1024);
             pending.start(RecordingDiagnosis.QUESTION);
             require(stalled.sent.await(5, TimeUnit.SECONDS), "test reached in-flight response");
             if (!time) pending.cancel();
-            interrupted.expect(time ? "timeout" : "cancelled");
+            String reason = time ? "timeout" : "cancelled";
+            interrupted.expect(reason);
             require(stalled.cancelled.getCount() == 0 && stalled.requests.size() == 1 && interrupted.finding.isEmpty(), "in-flight response cancelled");
+            JSONArray trace = audit.read(reason);
+            boolean matched = false;
+            for (int i = 0; i < trace.length(); i++) {
+                JSONObject event = trace.getJSONObject(i);
+                matched |= "request_end".equals(event.optString("type")) && reason.equals(event.getJSONObject("data").optString("status"));
+            }
+            require(matched, "REQ-050.9 the in-flight request and session report the same stop reason");
         }
 
         // REQ-050.10: failure after a received stream item preserves evidence and starts no automatic retry.

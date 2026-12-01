@@ -202,7 +202,10 @@ public final class RecordingDiagnosis {
                         check();
                         if (reply.response == null) throw failure("incomplete");
                     } catch (AgentAuditSession.ModelFailure e) {
-                        failure.set(e.outcome); throw e;
+                        String outcome = stop.get();
+                        if (outcome == null) outcome = SystemClock.elapsedRealtime() >= deadline ? "timeout" : e.outcome;
+                        failure.set(outcome);
+                        throw outcome.equals(e.outcome) ? e : failure(outcome);
                     }
                 });
             } catch (IOException e) {

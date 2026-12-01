@@ -37,8 +37,14 @@ public final class ChatGptRecordingModelAcceptance {
             AgentAuditSession.ModelFailure limited = ChatGptRecordingModel.httpFailure(429,
                 new ByteArrayInputStream("Too many requests".getBytes(StandardCharsets.UTF_8)), received::add);
             require("usage_limit".equals(limited.outcome), "non-JSON 429 not classified");
-            require(received.size() == 1 && received.get(0).optInt("status") == 429
-                && "Too many requests".equals(received.get(0).optString("body")), "HTTP error not audited");
+            require(received.size() == 2 && received.get(0).optInt("status") == 429
+                && "Too many requests".equals(received.get(1).optString("body")), "HTTP status precedes the audited body");
+            received.clear();
+            AgentAuditSession.ModelFailure interrupted = ChatGptRecordingModel.httpFailure(429, new InputStream() {
+                @Override public int read() throws IOException { throw new IOException("incomplete error body"); }
+            }, received::add);
+            require("usage_limit".equals(interrupted.outcome) && received.size() == 1
+                && received.get(0).optInt("status") == 429, "REQ-050.10 known 429 survives a lost error body");
             require("account_unavailable".equals(ChatGptRecordingModel.httpFailure(401,
                 new ByteArrayInputStream(new byte[0]), ignored -> {}).outcome), "unauthorized not classified");
         } catch (Exception e) { throw new AssertionError(e); }

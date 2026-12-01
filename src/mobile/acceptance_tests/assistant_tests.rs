@@ -879,14 +879,14 @@ fn recording_inspection_rejects_mismatched_component_pins_without_knowledge_read
         let mut session: Value = serde_json::from_str(&header()).unwrap();
         let mut records = Vec::new();
         if in_header {
-            session["component"] = json!({"knowledge_revision":"unrelated"});
+            session["component"] = json!({"knowledge":{"revision":"unrelated"}});
         }
         records.push(session.to_string());
         if !in_header {
             records.push(action(
                 "component.apply",
                 1000,
-                json!({"knowledge_revision":"unrelated"}),
+                json!({"knowledge":{"revision":"unrelated"}}),
             ));
         }
         records.push(action(

@@ -61,6 +61,12 @@ fn snapshot_pin_mismatch(
             .get("knowledge_repository")
             .and_then(Value::as_str)
             .is_some_and(|repository| repository != catalog.pin().repository())
+        || snapshot["knowledge"]["revision"]
+            .as_str()
+            .is_some_and(|revision| revision != catalog.pin().revision())
+        || snapshot["knowledge"]["repository"]
+            .as_str()
+            .is_some_and(|repository| repository != catalog.pin().repository())
 }
 
 struct Offline;

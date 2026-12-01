@@ -154,7 +154,15 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
             || "rate_limit_exceeded".equals(code) || "insufficient_quota".equals(code);
     }
     static AgentAuditSession.ModelFailure httpFailure(int status, InputStream in, Consumer<JSONObject> event) throws IOException, JSONException {
-        String body = errorPayload(in);
+        event.accept(new JSONObject().put("type", "http_status").put("status", status));
+        String body;
+        try {
+            body = errorPayload(in);
+        } catch (IOException | AgentAuditSession.ModelFailure unreadable) {
+            String outcome = errorOutcome(status, "");
+            if (!"provider_error".equals(outcome)) return failure(outcome);
+            throw unreadable;
+        }
         JSONObject payload;
         try { payload = new JSONObject(body); } catch (JSONException e) { payload = null; }
         event.accept(new JSONObject().put("type", "http_error").put("status", status).put("body", body));
