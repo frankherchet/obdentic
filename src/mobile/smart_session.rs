@@ -524,7 +524,9 @@ async fn execute<E: Exchange>(
                     done.ok = true;
                     match command {
                         UdsSessionCommand::Enter => scheduler.entered(key),
-                        UdsSessionCommand::Leave => scheduler.closed(key, now, &mut uds.targets),
+                        UdsSessionCommand::Leave => {
+                            scheduler.closed(key, completed, &mut uds.targets)
+                        }
                         UdsSessionCommand::TesterPresent => {
                             scheduler.cost(cost);
                             scheduler.maintained(key, completed);
@@ -544,7 +546,7 @@ async fn execute<E: Exchange>(
                         UdsSessionCommand::Enter => {
                             match expected_negative_response(0x10, &error.observations, &responder)
                             {
-                                Some(nrc) => scheduler.activation_refused(key, nrc, now),
+                                Some(nrc) => scheduler.activation_refused(key, nrc, completed),
                                 None => scheduler.activation_unconfirmed(key, completed),
                             }
                         }
@@ -559,9 +561,9 @@ async fn execute<E: Exchange>(
                             match expected_negative_response(0x3E, &error.observations, &responder)
                             {
                                 Some(nrc @ 0x11..=0x13) => {
-                                    scheduler.keepalive_refused(key, nrc, now);
+                                    scheduler.keepalive_refused(key, nrc, completed);
                                 }
-                                _ => scheduler.keepalive_lost(key, now, &mut uds.targets),
+                                _ => scheduler.keepalive_lost(key, completed, &mut uds.targets),
                             }
                         }
                     }

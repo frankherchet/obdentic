@@ -1378,6 +1378,70 @@ fn req_040_2_header_setup_delay_does_not_shorten_maintenance_gap() {
     assert_eq!(maintenance.started_ms - activation.started_ms, 2_000);
 }
 
+// REQ-040.5: a transient refusal after delayed header setup backs off from the completion, not the step start.
+#[test]
+fn req_040_5_refusal_backoff_runs_from_completion_after_header_setup_delay() {
+    let mut d = drive();
+    d.probe.script("ATSH 7E0\r", None, Behavior::Delayed(100));
+    refuse_activation(&d.probe, 0x22, 2);
+    assert_eq!(d.step(0, engine_now(&d, 0))["action"], "activate");
+    d.requests();
+    let early = d.step(2_000, engine_now(&d, 2_000));
+    assert_eq!(early["action"], "idle", "{early}");
+    let early = d.step(2_099, engine_now(&d, 2_099));
+    assert_eq!(early["action"], "idle", "{early}");
+    assert!(d.requests().is_empty());
+    let retry = d.step(2_100, engine_now(&d, 2_100));
+    assert_eq!(retry["action"], "activate", "{retry}");
+    assert_eq!(d.requests(), ["7E0:1003"]);
+    let sent: Vec<_> = d
+        .probe
+        .transactions()
+        .into_iter()
+        .filter(|event| event.wire == "1003\r")
+        .collect();
+    assert_eq!(sent[1].started_ms - sent[0].started_ms, 2_000);
+}
+
+// REQ-040.5: the backoff after a confirmed return of an unconfirmed activation starts at the delayed `50 01`.
+#[test]
+fn req_040_5_confirmed_return_backoff_runs_from_completion() {
+    let mut d = drive();
+    d.probe
+        .script("1003\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    d.probe
+        .script("1001\r", Some("7E0"), Behavior::Delayed(100));
+    assert_eq!(d.step(0, engine_held(&d, 0))["action"], "activate");
+    assert_eq!(d.step(0, engine_held(&d, 0))["action"], "close");
+    d.requests();
+    let early = d.step(2_000, engine_held(&d, 2_000));
+    assert_eq!(early["action"], "idle", "{early}");
+    let early = d.step(2_099, engine_held(&d, 2_099));
+    assert_eq!(early["action"], "idle", "{early}");
+    assert!(d.requests().is_empty());
+    let retry = d.step(2_100, engine_held(&d, 2_100));
+    assert_eq!(retry["action"], "activate", "{retry}");
+}
+
+// REQ-040.5: loss evidence from `3E 80` starts its backoff at the delayed answer.
+#[test]
+fn req_040_5_keepalive_loss_backoff_runs_from_completion() {
+    let mut d = drive();
+    d.step(0, engine_held(&d, 0));
+    d.probe.script(
+        "3E80\r",
+        Some("7E0"),
+        Behavior::timed(&[(100, &negative(0x3E, 0x7F))], Some(100)),
+    );
+    assert_eq!(d.step(2_000, engine_held(&d, 2_000))["action"], "maintain");
+    d.requests();
+    let early = d.step(4_099, engine_held(&d, 4_099));
+    assert_eq!(early["action"], "idle", "{early}");
+    assert!(d.requests().is_empty());
+    let retry = d.step(4_100, engine_held(&d, 4_100));
+    assert_eq!(retry["action"], "activate", "{retry}");
+}
+
 // REQ-040.2: setup latency does not consume any of the four-second assumption horizon.
 #[test]
 fn req_040_2_horizon_is_measured_from_activation_send_after_setup() {
