@@ -226,7 +226,7 @@ fn inspect_part(reader: impl BufRead) -> Result<(Value, coverage::Part), String>
                         .to_string();
                     value_provenance.insert(
                         key.clone(),
-                        json!({"at":event["at"],"offset_us":event["offset_us"]}),
+                        json!({"at":event["at"],"offset_us":event["offset_us"],"event_line":index + 1}),
                     );
                     values.insert(key, decoded["data"].clone());
                 } else if action == "adapter.throughput" {
@@ -237,11 +237,11 @@ fn inspect_part(reader: impl BufRead) -> Result<(Value, coverage::Part), String>
                 } else if action == "knowledge.availability" {
                     let (table, counts) = availability_table(&decoded["data"]);
                     jobs.push(
-                        json!({"action":action,"at":event["at"],"data":decoded["data"],
+                        json!({"action":action,"at":event["at"],"offset_us":event["offset_us"],"event_line":index + 1,"data":decoded["data"],
                         "table":table,"counts":counts}),
                     );
                 } else {
-                    jobs.push(json!({"action":action,"at":event["at"],"data":decoded["data"]}));
+                    jobs.push(json!({"action":action,"at":event["at"],"offset_us":event["offset_us"],"event_line":index + 1,"data":decoded["data"]}));
                 }
             }
             _ => {}

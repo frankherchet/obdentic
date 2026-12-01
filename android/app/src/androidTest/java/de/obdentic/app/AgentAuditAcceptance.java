@@ -618,6 +618,9 @@ final class AgentAuditAcceptance {
             service.disconnect();
             awaitShared(() -> "disconnected".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"));
             java.nio.file.Files.copy(source.toPath(), new java.io.File(destination, recording).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            int beforeReplay = link.commands.size();
+            RecordingDiagnosisAcceptance.run(target);
+            require(link.commands.size() == beforeReplay, "REQ-050.1 recording diagnosis emitted no adapter traffic");
         } finally {
             if (audit != null) try { audit.stop("cancelled"); } catch (IOException ignored) { }
             service.disconnect(); service.connector = connector; service.vehicles = vehicles;

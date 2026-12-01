@@ -690,6 +690,7 @@ fn req_041_8_results_keep_provenance_and_name_failures_instead_of_zero() {
     assert_eq!(signal["provenance"]["freshness"], "stale");
     assert_eq!(signal["provenance"]["responder"], "7E8");
     assert_eq!(signal["provenance"]["capture"]["offset_us"], 1_000);
+    assert_eq!(signal["provenance"]["capture"]["event_line"], 2);
     assert_eq!(signal["value"].as_f64(), Some(1726.0));
 }
 
@@ -841,6 +842,8 @@ fn req_041_10_recording_inspection_is_offline_and_only_for_the_selected_recordin
     assert_eq!(inspected["signals"][0]["key"], "engine.rpm");
     assert_eq!(inspected["recording"]["complete"], true);
     let scan = &inspected["dtc_scan"];
+    assert_eq!(scan["event_line"], 3);
+    assert_eq!(scan["offset_us"], 2_000);
     assert_eq!(scan["stored"][0]["codes"][0], "P010C", "{inspected}");
     assert_eq!(scan["pending"][0]["no_dtcs"], true);
     assert!(commands(&state).is_empty(), "replay touched the adapter");

@@ -892,6 +892,15 @@ public final class ObdService extends Service {
         if(!directory.equals(file.getParentFile()) || !filename.equals(file.getName())) throw new IOException("Ungültiger Aufnahmepfad");
         return file;
     }
+
+    File replayDiagnosisSource(String filename) throws IOException {
+        if (!"replay".equals(mode) || busy || !replayFilename.equals(filename))
+            throw new IOException("Die gewählte Aufnahme ist noch nicht verfügbar");
+        File file = recordingFile(filename);
+        if (!file.isFile()) throw new IOException("Die gewählte Aufnahme ist nicht verfügbar");
+        return file;
+    }
+
     private void deleteRecordingNow(String filename) {
         File file;
         try { file=recordingFile(filename); }

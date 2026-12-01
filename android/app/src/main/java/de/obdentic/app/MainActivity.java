@@ -152,7 +152,8 @@ public class MainActivity extends Activity {
     @Override protected void onStart(){super.onStart();getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
     @Override protected void onStop(){getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);super.onStop();}
     @Override protected void onResume(){super.onResume();resumed=this;handler.post(poll);if(service()!=null)service().resumeIfBlocked();}
-    @Override protected void onPause(){handler.removeCallbacks(poll);if(resumed==this)resumed=null;if(firstUseDialog!=null)firstUseDialog.dismiss();if(networkSettingsDialog!=null)networkSettingsDialog.dismiss();super.onPause();}
+    private RecordingDiagnosisDialog recordingDiagnosis;
+    @Override protected void onPause(){handler.removeCallbacks(poll);if(resumed==this)resumed=null;if(firstUseDialog!=null)firstUseDialog.dismiss();if(networkSettingsDialog!=null)networkSettingsDialog.dismiss();if(recordingDiagnosis!=null){recordingDiagnosis.close();recordingDiagnosis=null;}super.onPause();}
     @Override protected void onSaveInstanceState(Bundle out){out.putString("screen",screen.name());out.putString("returnTo",returnTo.name());out.putBoolean("moreChecks",moreChecks);out.putBoolean("recordingSettings",recordingSettings);out.putStringArrayList("fileActions",new ArrayList<>(fileActions));out.putString("pendingExport",pendingExport);super.onSaveInstanceState(out);}
     private android.window.OnBackInvokedCallback backToWorkArea;
     /** Back on a context target returns to its work area; on a work area the system handles back as before. Registered only while needed. */
@@ -218,6 +219,7 @@ public class MainActivity extends Activity {
         collectHistory();
         String key=pending.signature()+"|"+screen+"|"+mode+"|"+phase+"|"+state.optString("recording")+"|"+state.optString("autoRecording")+state.optBoolean("autoRecord")+"|"+array("selected").toString()+"|"+state.opt("vehicles")+"|"+udsStructureKey();
         if(screen==Screen.LIVE)key+="|"+smartStructureKey()+"|"+state.opt("component")+"|"+gapStructureKey()+"|"+coverageKind(state)+"|"+(array("values").length()>0);
+        if(screen==Screen.LIVE&&mode.equals("replay"))key+="|"+state.optBoolean("busy")+"|"+state.optString("replayFile");
         if(screen==Screen.DIAGNOSE||screen==Screen.AUFNAHMEN||screen==Screen.ADAPTER)key+="|"+state.optBoolean("busy");
         if(screen==Screen.DIAGNOSE)key+="|"+state.opt("diagnostics")+"|"+state.opt("jobResult")+"|"+state.opt("vehicle")+"|"+state.opt("throughput");
         if(screen==Screen.AUFNAHMEN)key+="|"+shownRecords()+"|"+array("records").length()+"|"+RecordingExporter.folder(this)+"|"+RecordingExporter.auto(this)+"|"+state.optString("replayFile");
@@ -418,10 +420,24 @@ public class MainActivity extends Activity {
     private static String duration(long ms){long s=ms/1000;return s>=60?(s/60)+" min "+(s%60)+" s":s+" s";}
     private void render(){body.removeAllViews();valueViews.clear();freshnessViews.clear();graphViews.clear();rangeViews.clear();udsRemaining=null;coverageView=null;smartSummary=smartChanges=smartSessions=null;
         switch(screen){case LIVE:live();break;case DIAGNOSE:diagnose();break;case AUFNAHMEN:recordings();break;case ADAPTER:connection();break;case FAHRZEUGE:vehicles();break;default:accountTab();}}
+    private void openRecordingDiagnosis(String filename){
+        try {
+            recordingDiagnosis=new RecordingDiagnosisDialog(this,service().replayDiagnosisSource(filename));
+            recordingDiagnosis.show();
+        } catch(java.io.IOException e){toast(e.getMessage());}
+    }
     private void live(){
         title("Live");
         String mode=state.optString("mode","live");boolean replay=mode.equals("replay"),ready=state.optString("phase").equals("ready");
         JSONArray selected=array("selected");
+        if(replay){
+            String filename=state.optString("replayFile");
+            LinearLayout assistant=card();
+            note(assistant,"AUFNAHME ANALYSIEREN",ACCENT);
+            note(assistant,filename.isEmpty()?"Keine Aufnahme ausgewählt":filename,MUTED);
+            Button analyze=addButton(assistant,"Diagnose mit ChatGPT",()->act(()->openRecordingDiagnosis(filename)));
+            analyze.setEnabled(!filename.isEmpty()&&!state.optBoolean("busy"));
+        }
         boolean recordingNow=!state.optString("recording").isEmpty();
         if(!replay&&!ready){
             // without a connection: one start surface, no locked recording actions and no old values shown as current
