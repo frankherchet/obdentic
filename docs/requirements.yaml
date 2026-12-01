@@ -1543,13 +1543,14 @@ requirements:
     source: "M6 Android assistant kickoff; offline recording diagnosis"
     depends_on: [REQ-041, REQ-042, REQ-043, REQ-044, REQ-045, REQ-046]
     description: >
-      The user opens an existing saved recording and asks a typed question.
+      The user opens an existing saved recording and types the fixed diagnosis
+      question “Prüfe mein Auto”.
       Diagnosis does not require a connected vehicle; deterministic acceptance
       uses a scripted client offline. Real cloud inference is separate and
       optional, and does not replace local replay.
     acceptance:
       - id: REQ-050.1
-        text: "Normal flow: In the saved recording replay the user can start the typed assistant with that recording identified and fixed for the diagnosis. In a fully offline scripted EGR/MAF fixture it uses the existing recording tool, starts zero adapter and network requests, and returns findings, uncertainty, missing evidence and resolvable recording-event references."
+        text: "Normal flow: In the saved recording replay the user can type the fixed question ‘Prüfe mein Auto’ with that recording identified and fixed for the diagnosis. No other question starts this diagnosis. In a fully offline scripted EGR/MAF fixture it uses the existing recording tool, starts zero adapter and network requests, and returns findings, uncertainty, missing evidence and resolvable recording-event references."
       - id: REQ-050.2
         text: "Normal flow: Before the first eligible cloud request, show the diagnostic facts and metadata about to leave the app. A later request with new diagnostic content requires renewed confirmation; the full request preview remains inspectable. Only approved semantic excerpts and reviewed necessary instructions/tool data are sent, never a full recording, raw frames, VIN, ECU or adapter identifiers, or credential data in the diagnostic JSON."
       - id: REQ-050.3
@@ -1572,6 +1573,10 @@ requirements:
         text: "Failure condition evidence is absent, stale or not attributable to the selected recording → different success: Leave the fact unknown or explicitly stale and distinguish any inference from evidence; never present an unknown fact as zero or evidence of health."
       - id: REQ-050.12
         text: "Failure condition the next serialized diagnostic request exceeds 128 KiB UTF-8 JSON → try again: Show the size limit before dispatch and let the user reduce context explicitly. Do not send a truncated or recomposed payload without new preview and confirmation."
+      - id: REQ-050.13
+        text: "Normal flow: The approved saved-recording cloud request contains the fixed question, reviewed static instructions and tool declarations, necessary model and protocol metadata, and only a closed projection of selected recording facts. The projection admits reviewed semantic signal names, decoded numeric values and their units, known diagnostic trouble codes, typed availability and freshness, and session-local evidence numbers. The app resolves those numbers to recording events locally. Given a local result with responder IDs, paths, absolute timestamps, raw data or arbitrary text in errors or notes, none of those fields appears in the previewed or dispatched diagnostic JSON."
+      - id: REQ-050.14
+        text: "Failure condition the model returns text, an unknown tool, or invalid tool arguments that contain material outside the approved request contract → safe stop for that content: Never echo it into a later request. A follow-up may include only necessary provider correlation metadata, validated closed tool calls and typed permitted results or refusal codes. An offline test injects identifier markers into model text and invalid arguments and verifies that none of the markers appears in any subsequent cloud request. Preserve the actual received content in the local audit as required by REQ-045."
 
   - id: REQ-051
     title: Run a bounded typed assistant diagnosis in an existing live vehicle session

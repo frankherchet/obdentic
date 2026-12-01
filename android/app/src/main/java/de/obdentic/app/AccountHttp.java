@@ -21,11 +21,32 @@ public final class AccountHttp {
     public static final int LONG_TIMEOUT_MS = 30_000;
 
     private AccountHttp() {}
+    /** Cancellation for one bounded request, including a request not yet connected. */
+    public static final class Cancellation {
+        private boolean cancelled;
+        private HttpsURLConnection connection;
+        public synchronized boolean isCancelled() { return cancelled; }
+        public void cancel() {
+            HttpsURLConnection active;
+            synchronized (this) { cancelled = true; active = connection; }
+            if (active != null) new Thread(active::disconnect, "cancel-account-request").start();
+        }
+        private synchronized boolean attach(HttpsURLConnection active) {
+            if (cancelled) return false;
+            connection = active;
+            return true;
+        }
+        private synchronized void detach(HttpsURLConnection active) {
+            if (connection == active) connection = null;
+        }
+    }
+
 
     /** One request; {@code body} is form encoded, null for a GET. */
     public static final class Request {
         public final String method, url, body;
         public final int timeoutMs;
+        public Cancellation cancellation;
 
         public Request(String method, String url, String body, int timeoutMs) {
             this.method = method;
@@ -110,6 +131,7 @@ public final class AccountHttp {
         @Override public Response send(Request r) throws IOException {
             if (!r.url.startsWith("https://")) throw new IOException("not_https");
             HttpsURLConnection c = (HttpsURLConnection) new URL(r.url).openConnection();
+            if (r.cancellation != null && !r.cancellation.attach(c)) throw new IOException("cancelled");
             try {
                 if (sockets != null) c.setSSLSocketFactory(sockets);
                 if (names != null) c.setHostnameVerifier(names);
@@ -126,14 +148,24 @@ public final class AccountHttp {
                     c.setDoOutput(true);
                     c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
                     c.setFixedLengthStreamingMode(bytes.length);
-                    try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
+                    check(r);
+                    try (OutputStream out = c.getOutputStream()) {
+                        check(r);
+                        out.write(bytes);
+                    }
                 }
+                check(r);
                 int status = c.getResponseCode();
                 InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
                 return read(status, in);
             } finally {
+                if (r.cancellation != null) r.cancellation.detach(c);
                 c.disconnect();
             }
+        }
+
+        private static void check(Request request) throws IOException {
+            if (request.cancellation != null && request.cancellation.isCancelled()) throw new IOException("cancelled");
         }
 
         private static Response read(int status, InputStream in) throws IOException {

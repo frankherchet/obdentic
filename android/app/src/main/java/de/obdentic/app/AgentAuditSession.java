@@ -123,8 +123,16 @@ public final class AgentAuditSession {
 
     public String sessionId() { return id; }
     public interface ModelDispatch { void send(String requestJson); }
-    /** Audit the actual request before the synchronous synthetic client receives it. */
+    public interface StreamingDispatch { void send(String requestJson, Runnable dispatched); }
     public void runModelRequest(JSONObject request, String turnId, String requestId, ModelDispatch dispatch) throws IOException {
+        runStreamingModelRequest(request, turnId, requestId, (json, sent) -> {
+            dispatch.send(json);
+            sent.run();
+        });
+    }
+
+    /** Persist intent before the client starts and record dispatch at its actual send boundary. */
+    public void runStreamingModelRequest(JSONObject request, String turnId, String requestId, StreamingDispatch dispatch) throws IOException {
         String exact;
         synchronized (LOCK) {
             if (active != this || failed || ended || inFlightRequest != null || !disclosureApproved || disclosureDenied
@@ -143,8 +151,14 @@ public final class AgentAuditSession {
             }
         }
         try {
-            dispatch.send(exact);
-            append("request_dispatched", new JSONObject(), turnId, requestId, null);
+            boolean[] sent = {false};
+            dispatch.send(exact, () -> {
+                if (sent[0]) throw new IllegalStateException("Duplicate request dispatch");
+                try { append("request_dispatched", new JSONObject(), turnId, requestId, null); }
+                catch (IOException e) { throw new java.io.UncheckedIOException(e); }
+                sent[0] = true;
+            });
+            if (!sent[0]) throw new ModelFailure("not_dispatched");
             append("request_end", new JSONObject().put("status", "completed"), turnId, requestId, null);
         } catch (JSONException e) {
             synchronized (LOCK) { failed = true; active = null; }

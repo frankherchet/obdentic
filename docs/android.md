@@ -933,7 +933,7 @@ vehicle acceptance, and no row is a hardware result.
 
 ## Agent session audit (REQ-045)
 
-The synthetic-client audit (`AgentAuditSession`, no real model wiring: #326/#328) writes one versioned JSONL file per diagnosis into a
+The agent audit (`AgentAuditSession`) writes one versioned JSONL file per diagnosis into a
 folder the user selects once (Konto → "Protokollordner auswählen"; internal-storage SAF tree of the local external-storage provider only,
 with a warning that the files are unencrypted and visible in the file manager). An entry counts as stored when its write and
 `FileDescriptor.sync()` returned; every request and tool call is persisted before it is dispatched, and any failure, a missing or revoked
@@ -963,6 +963,28 @@ result offline, copy the debug app's `files/req-046-23` directory into a private
 `obdentic-mobile-report`, then run `python3 tools/check-shared-diagnosis.py <directory> <path-to-obdentic-mobile-report>`.
 The verifier checks the audited attempts and results against their recording offsets and the shared TX sequence, including an incomplete
 audit prefix. The generated data is synthetic; it is not adapter or vehicle evidence.
+
+## Diagnose aus einer Aufnahme (REQ-050)
+
+Öffne unter **Aufnahmen** eine Datei als Replay, wähle **Diagnose mit ChatGPT**
+und tippe **Prüfe mein Auto**. Die Diagnose bleibt an diese Datei gebunden und
+verbindet sich nicht mit dem Fahrzeug. Ohne berechtigtes ChatGPT-Konto, ohne
+passenden Knowledge-Stand oder ohne beschreibbaren Protokollordner startet
+keine Modellanfrage. Das lokale Replay bleibt ohne Konto und Internet nutzbar.
+
+Vor jeder Übertragung siehst du die vollständige Anfrage. ChatGPT erhält die
+feste Frage und ausgewählte strukturierte Fakten, keine vollständige Aufnahme,
+Rohdaten, Fahrzeugkennungen oder Modelltexte aus vorherigen Antworten.
+Belegnummern werden nur auf dem Gerät zur Ereigniszeile der Aufnahme aufgelöst.
+Lehnst du ab, wird nichts Weiteres gesendet. Ist eine Anfrage größer als 128 KiB,
+kannst du weniger Belege wählen und erhältst eine neue Vorschau.
+
+Der Lauf endet nach höchstens vier Modellanfragen, zwölf Werkzeugvorschlägen
+oder 60 Sekunden ab der ersten Anfrage. Du kannst vorher abbrechen. Bei
+Verbindungsfehlern, unvollständiger Antwort oder Nutzungslimit wird nicht
+automatisch wiederholt. Die lokale Prüfung kann das Audit ohne Modell oder
+Fahrzeug nachvollziehen. `SharedDiagnosisRunner` prüft die Aufnahme-Diagnose
+mit der synthetischen EGR/MAF-Aufnahme ohne Cloud- oder Fahrzeugzugriff.
 
 ## Acceptance
 

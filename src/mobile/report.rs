@@ -2,13 +2,72 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::Path,
     time::Duration,
 };
 
 use super::{coverage, Exchange, MobileCore};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+struct HashingReader<R> {
+    inner: R,
+    hash: Sha256,
+}
+
+impl<R: BufRead> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for HashingReader<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let bytes = self.inner.fill_buf().expect("buffer was already filled");
+        self.hash.update(&bytes[..amount]);
+        self.inner.consume(amount);
+    }
+}
+
+/// Same report as the CLI, plus the identity of the bytes used for its evidence.
+pub(super) fn report_with_identity(path: &Path) -> Result<Value, String> {
+    let mut reader = HashingReader {
+        inner: open(path)?,
+        hash: Sha256::new(),
+    };
+    let (mut report, part) = inspect_part(&mut reader)?;
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|error| error.to_string())?;
+    report["source_sha256"] = json!(format!("{:x}", reader.hash.finalize()));
+    add_coverage(&mut report, &part);
+    Ok(report)
+}
+
+fn snapshot_pin_mismatch(
+    snapshot: &Value,
+    catalog: &crate::knowledge_db::KnowledgeCatalog,
+) -> bool {
+    snapshot
+        .get("knowledge_revision")
+        .and_then(Value::as_str)
+        .is_some_and(|revision| revision != catalog.pin().revision())
+        || snapshot
+            .get("knowledge_repository")
+            .and_then(Value::as_str)
+            .is_some_and(|repository| repository != catalog.pin().repository())
+        || snapshot["knowledge"]["revision"]
+            .as_str()
+            .is_some_and(|revision| revision != catalog.pin().revision())
+        || snapshot["knowledge"]["repository"]
+            .as_str()
+            .is_some_and(|repository| repository != catalog.pin().repository())
+}
 
 struct Offline;
 impl Exchange for Offline {
@@ -46,7 +105,10 @@ pub fn report_set(paths: &[impl AsRef<Path>]) -> Result<Value, String> {
         parts.push(part);
     }
     let coverage = coverage::derive(&parts);
-    let mismatch = coverage["knowledge_pin_mismatch"] == true;
+    let mismatch = coverage["knowledge_pin_mismatch"] == true
+        || files
+            .iter()
+            .any(|file| file["knowledge_pin_mismatch"] == true);
     let issues = if mismatch {
         coverage["issues"].clone()
     } else {
@@ -60,7 +122,12 @@ pub fn report_set(paths: &[impl AsRef<Path>]) -> Result<Value, String> {
 
 pub fn inspect(reader: impl BufRead) -> Result<Value, String> {
     let (mut report, part) = inspect_part(reader)?;
-    let coverage = coverage::derive(std::slice::from_ref(&part));
+    add_coverage(&mut report, &part);
+    Ok(report)
+}
+
+fn add_coverage(report: &mut Value, part: &coverage::Part) {
+    let coverage = coverage::derive(std::slice::from_ref(part));
     if coverage["knowledge_pin_mismatch"] == true {
         report["knowledge_pin_mismatch"] = json!(true);
         if let (Some(issues), Some(found)) = (
@@ -71,7 +138,6 @@ pub fn inspect(reader: impl BufRead) -> Result<Value, String> {
         }
     }
     report["coverage"] = coverage;
-    Ok(report)
 }
 
 /// The report of one file without coverage, and the file as a part of a run (REQ-038.9): its raw
@@ -79,6 +145,8 @@ pub fn inspect(reader: impl BufRead) -> Result<Value, String> {
 fn inspect_part(reader: impl BufRead) -> Result<(Value, coverage::Part), String> {
     let mut coverage_part = coverage::Part::default();
     let mut core = MobileCore::new(Offline)?;
+    let catalog = crate::knowledge_db::KnowledgeCatalog::embedded_pinned()
+        .map_err(|error| error.to_string())?;
     let mut session = None;
     let mut complete = false;
     let mut outcome = Value::Null;
@@ -129,6 +197,8 @@ fn inspect_part(reader: impl BufRead) -> Result<(Value, coverage::Part), String>
             if !event["component"].is_null() && !event["component"].is_object() {
                 issues.push("header component snapshot is not an object".into());
             }
+            pin_mismatch |= snapshot_pin_mismatch(&event["component"], &catalog);
+            pin_mismatch |= snapshot_pin_mismatch(&event["smart"], &catalog);
             session = Some(event);
             continue;
         }
@@ -163,6 +233,7 @@ fn inspect_part(reader: impl BufRead) -> Result<(Value, coverage::Part), String>
                     issues.push(format!("{action}: {}", recorded["error"]));
                     continue;
                 }
+                pin_mismatch |= snapshot_pin_mismatch(&recorded["data"], &catalog);
                 if action == "smart.set" {
                     // REQ-036.5: a recorded smart-analysis set change is shown as recorded. It is
                     // pure evidence of an earlier live session: never replayed through the core,
@@ -226,7 +297,7 @@ fn inspect_part(reader: impl BufRead) -> Result<(Value, coverage::Part), String>
                         .to_string();
                     value_provenance.insert(
                         key.clone(),
-                        json!({"at":event["at"],"offset_us":event["offset_us"]}),
+                        json!({"at":event["at"],"offset_us":event["offset_us"],"event_line":index + 1}),
                     );
                     values.insert(key, decoded["data"].clone());
                 } else if action == "adapter.throughput" {
@@ -237,11 +308,11 @@ fn inspect_part(reader: impl BufRead) -> Result<(Value, coverage::Part), String>
                 } else if action == "knowledge.availability" {
                     let (table, counts) = availability_table(&decoded["data"]);
                     jobs.push(
-                        json!({"action":action,"at":event["at"],"data":decoded["data"],
+                        json!({"action":action,"at":event["at"],"offset_us":event["offset_us"],"event_line":index + 1,"data":decoded["data"],
                         "table":table,"counts":counts}),
                     );
                 } else {
-                    jobs.push(json!({"action":action,"at":event["at"],"data":decoded["data"]}));
+                    jobs.push(json!({"action":action,"at":event["at"],"offset_us":event["offset_us"],"event_line":index + 1,"data":decoded["data"]}));
                 }
             }
             _ => {}

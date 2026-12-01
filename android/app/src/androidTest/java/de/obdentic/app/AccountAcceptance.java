@@ -599,6 +599,16 @@ final class AccountAcceptance {
             waitUntil(() -> f.auth.count(TOKEN_URL) == 2, 5000, "the refresh request arrives");
             SystemClock.sleep(400);
             require(f.auth.count(TOKEN_URL) == 2, "REQ-043.6 the second caller waits, no second refresh request");
+            // REQ-050.9: a diagnosis waiting behind a refresh is interruptible and does not start another refresh.
+            AccountHttp.Cancellation cancellation = new AccountHttp.Cancellation();
+            ChatGptAccount.Token[] denied = new ChatGptAccount.Token[1];
+            Thread waiting = new Thread(() -> denied[0] = f.account.accessToken(cancellation, 10000));
+            waiting.start();
+            cancellation.cancel();
+            waiting.interrupt();
+            waiting.join(2000);
+            require(!waiting.isAlive() && denied[0] != null && denied[0].value == null && f.auth.count(TOKEN_URL) == 2,
+                "cancelled diagnostic token wait never refreshes");
             release.countDown();
             a.join(10000); b.join(10000);
             require(out[0].value != null && out[0].value.equals(out[1].value) && f.auth.count(TOKEN_URL) == 2, "REQ-043.6 both callers get the one new access token");
@@ -647,6 +657,7 @@ final class AccountAcceptance {
                 ChatGptAccount.Token t = f.account.accessToken();
                 require(t.value == null && t.failure == ChatGptAccount.Failure.UNREACHABLE, "REQ-043.8 " + kind + ": no token, unreachable");
                 require(f.account.snapshot().status == ChatGptAccount.Status.UNREACHABLE && f.account.snapshot().status.label.equals("ChatGPT nicht erreichbar"), "REQ-043.8 " + kind + " shows 'ChatGPT nicht erreichbar'");
+                require(new ChatGptRecordingModel(f.account).eligible(), "REQ-050.10 a temporary account error leaves a user retry possible");
                 require(f.store.load().refreshToken.equals(before.refreshToken), "REQ-043.8 " + kind + " keeps every credential");
                 SystemClock.sleep(300);
                 require(f.auth.count(TOKEN_URL) == 2, "REQ-043.8 " + kind + " starts no background retry");

@@ -690,6 +690,7 @@ fn req_041_8_results_keep_provenance_and_name_failures_instead_of_zero() {
     assert_eq!(signal["provenance"]["freshness"], "stale");
     assert_eq!(signal["provenance"]["responder"], "7E8");
     assert_eq!(signal["provenance"]["capture"]["offset_us"], 1_000);
+    assert_eq!(signal["provenance"]["capture"]["event_line"], 2);
     assert_eq!(signal["value"].as_f64(), Some(1726.0));
 }
 
@@ -841,6 +842,8 @@ fn req_041_10_recording_inspection_is_offline_and_only_for_the_selected_recordin
     assert_eq!(inspected["signals"][0]["key"], "engine.rpm");
     assert_eq!(inspected["recording"]["complete"], true);
     let scan = &inspected["dtc_scan"];
+    assert_eq!(scan["event_line"], 3);
+    assert_eq!(scan["offset_us"], 2_000);
     assert_eq!(scan["stored"][0]["codes"][0], "P010C", "{inspected}");
     assert_eq!(scan["pending"][0]["no_dtcs"], true);
     assert!(commands(&state).is_empty(), "replay touched the adapter");
@@ -867,6 +870,38 @@ fn req_041_10_a_knowledge_pin_mismatch_stops_the_inspection_with_an_explicit_err
     assert_eq!(result["outcome"], "failed", "{result}");
     assert_eq!(result["reason"], "knowledge_pin_mismatch");
     assert!(result.get("signals").is_none());
+}
+
+#[test]
+fn recording_inspection_rejects_mismatched_component_pins_without_knowledge_reads() {
+    for in_header in [true, false] {
+        let (mut core, _) = ready();
+        let mut session: Value = serde_json::from_str(&header()).unwrap();
+        let mut records = Vec::new();
+        if in_header {
+            session["component"] = json!({"knowledge":{"revision":"unrelated"}});
+        }
+        records.push(session.to_string());
+        if !in_header {
+            records.push(action(
+                "component.apply",
+                1000,
+                json!({"knowledge":{"revision":"unrelated"}}),
+            ));
+        }
+        records.push(action(
+            "read",
+            1500,
+            json!({"semantic":"engine.rpm","response":[65,12,26,248],
+            "observations":[{"selected_responder":"7E8","responses":[]}]}),
+        ));
+        records.push(end(2000));
+        let recording = TempRecording::new("component-pin", &records);
+        select(&mut core, &recording);
+        let result = call(&mut core, json!({"tool":"recording_inspect"}));
+        assert_eq!(result["reason"], "knowledge_pin_mismatch", "{result}");
+        assert!(result.get("signals").is_none());
+    }
 }
 
 #[test]

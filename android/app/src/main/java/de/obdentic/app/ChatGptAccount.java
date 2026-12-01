@@ -555,16 +555,35 @@ public final class ChatGptAccount {
      * off the main thread. Without the plan permission it answers PLAN_NOT_ENABLED without any request (REQ-042.9).
      */
     public Token accessToken() {
+        return accessToken(null, AccountHttp.LONG_TIMEOUT_MS);
+    }
+
+    /** Like accessToken(), but a diagnosis can cancel waiting or an in-flight refresh. */
+    public Token accessToken(AccountHttp.Cancellation cancellation, int timeoutMs) {
+        long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
+        if (cancellation != null && cancellation.isCancelled()) return new Token(null, Failure.UNREACHABLE);
         Held h = held();
         if (h == null) return failure();
         Token t = usable(h.record);
         if (t != null) return t;
-        refreshLock.lock(); // REQ-043.6: one refresh at a time; a waiting caller re-checks the record afterwards
+        if (cancellation == null) refreshLock.lock();
+        else {
+            try {
+                if (!refreshLock.tryLock(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) return new Token(null, Failure.UNREACHABLE);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return new Token(null, Failure.UNREACHABLE);
+            }
+        }
         try {
+            if (cancellation != null && cancellation.isCancelled()) return new Token(null, Failure.UNREACHABLE);
             h = held();
             if (h == null) return failure();
             t = usable(h.record);
-            return t != null ? t : refresh(h.record, h.epoch);
+            if (t != null) return t;
+            int remaining = cancellation == null ? timeoutMs : (int)(deadline - android.os.SystemClock.elapsedRealtime());
+            return remaining > 0 ? refresh(h.record, h.epoch, cancellation, Math.min(remaining, AccountHttp.LONG_TIMEOUT_MS))
+                : new Token(null, Failure.UNREACHABLE);
         } finally {
             refreshLock.unlock();
         }
@@ -615,8 +634,10 @@ public final class ChatGptAccount {
         return null;
     }
 
-    private Token refresh(AccountStore.Record r, long startEpoch) {
+    private Token refresh(AccountStore.Record r, long startEpoch, AccountHttp.Cancellation cancellation, int timeoutMs) {
+        if (cancellation != null && cancellation.isCancelled()) return new Token(null, Failure.UNREACHABLE);
         synchronized (state) {
+            if (cancellation != null && cancellation.isCancelled()) return new Token(null, Failure.UNREACHABLE);
             if (epoch != startEpoch) return new Token(null, Failure.NOT_CONNECTED); // REQ-043.13: disconnected or replaced since the record was read; nothing is sent
             try {
                 // The old token may be spent as soon as the request leaves, even if its response is lost.
@@ -634,8 +655,12 @@ public final class ChatGptAccount {
         f.put("resource", config.resource);
         AccountHttp.Response resp;
         try {
-            resp = config.transport.send(AccountHttp.Request.post(config.origin + "/api/accounts/oauth/token", f, AccountHttp.LONG_TIMEOUT_MS));
+            AccountHttp.Request request = AccountHttp.Request.post(config.origin + "/api/accounts/oauth/token", f, timeoutMs);
+            request.cancellation = cancellation;
+            if (cancellation != null && cancellation.isCancelled()) return new Token(null, Failure.UNREACHABLE);
+            resp = config.transport.send(request);
         } catch (IOException e) {
+            if (cancellation != null && cancellation.isCancelled()) return new Token(null, Failure.UNREACHABLE);
             return temporary(startEpoch, "network");
         }
         String code = resp.errorCode();

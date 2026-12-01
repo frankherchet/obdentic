@@ -618,6 +618,9 @@ final class AgentAuditAcceptance {
             service.disconnect();
             awaitShared(() -> "disconnected".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"));
             java.nio.file.Files.copy(source.toPath(), new java.io.File(destination, recording).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            int beforeReplay = link.commands.size();
+            RecordingDiagnosisAcceptance.run(target, this::readRecordingDiagnosis);
+            require(link.commands.size() == beforeReplay, "REQ-050.1 recording diagnosis emitted no adapter traffic");
         } finally {
             if (audit != null) try { audit.stop("cancelled"); } catch (IOException ignored) { }
             service.disconnect(); service.connector = connector; service.vehicles = vehicles;
@@ -625,6 +628,21 @@ final class AgentAuditAcceptance {
             service.setAutoRecord(autoRecord); service.setDemo();
             awaitShared(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"));
         }
+    }
+
+    private JSONArray readRecordingDiagnosis(String outcome) throws Exception {
+        for (String[] child : children()) {
+            String[] lines = text(document(child[0])).split("\n");
+            if (lines.length < 2) continue;
+            JSONObject first = new JSONObject(lines[0]).getJSONObject("data");
+            if (!"recording-diagnosis-v1".equals(first.optString("runtime_version"))) continue;
+            JSONObject end = new JSONObject(lines[lines.length - 1]);
+            if (!"session_end".equals(end.optString("type")) || !outcome.equals(end.getJSONObject("data").optString("diagnosis_status"))) continue;
+            JSONArray events = new JSONArray();
+            for (String line : lines) events.put(new JSONObject(line));
+            return events;
+        }
+        throw new AssertionError("recording diagnosis audit missing for " + outcome);
     }
     private interface SharedReady { boolean get() throws Exception; }
     private static void awaitShared(SharedReady ready) throws Exception {

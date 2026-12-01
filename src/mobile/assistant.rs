@@ -569,7 +569,7 @@ impl<E: Exchange> MobileCore<E> {
                 "the user has not selected a recording",
             );
         };
-        let report = match report::report(path) {
+        let report = match report::report_with_identity(path) {
             Ok(report) => report,
             Err(error) => {
                 return tools::failure(
@@ -680,7 +680,7 @@ fn recording_view(report: &Value, identification: &BTreeSet<String>) -> Value {
                 age: end
                     .zip(offset)
                     .map(|(end, offset)| Duration::from_micros(end.saturating_sub(offset))),
-                capture: json!({"recorded_at":recorded["at"],"offset_us":recorded["offset_us"]}),
+                capture: json!({"recorded_at":recorded["at"],"offset_us":recorded["offset_us"],"event_line":recorded["event_line"]}),
             };
             json!({"key":key,"semantic":data["semantic"],"value":data.get("value").unwrap_or(&Value::Null),
                 "unit":data["unit"],"status":data["status"],"reason":data["error"],
@@ -697,7 +697,7 @@ fn recording_view(report: &Value, identification: &BTreeSet<String>) -> Value {
     };
     let dtc = last_job("dtc.scan").map(|job| {
         let data = &job["data"];
-        json!({"recorded_at":job["at"],"stored":data["observations"],
+        json!({"recorded_at":job["at"],"offset_us":job["offset_us"],"event_line":job["event_line"],"stored":data["observations"],
             "pending":data["pending"].get("observations").unwrap_or(&Value::Null)})
     });
     // The availability table lists every measured signal; identification rows carry the ECU values.
@@ -714,11 +714,12 @@ fn recording_view(report: &Value, identification: &BTreeSet<String>) -> Value {
                 .entry(entry["status"].as_str().unwrap_or("unknown"))
                 .or_insert(0) += 1;
         }
-        json!({"recorded_at":job["at"],"entries":entries,"counts":counts})
+        json!({"recorded_at":job["at"],"offset_us":job["offset_us"],"event_line":job["event_line"],"entries":entries,"counts":counts})
     });
     json!({
         "recording":{"mode":report["mode"],"profile":report["profile"],"complete":report["complete"],
-            "event_count":report["event_count"],"outcome":report["outcome"]},
+            "event_count":report["event_count"],"outcome":report["outcome"],
+            "source_sha256":report["source_sha256"]},
         "signals":signals,
         "dtc_scan":dtc,
         "availability":availability,
