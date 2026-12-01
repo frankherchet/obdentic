@@ -478,6 +478,7 @@ public final class ObdService extends Service {
         if(rotateBeforeRead && action.equals("read")) { rotateBeforeRead=false; synchronized(recordLock) { if(writer!=null && recordingProfile.equals(AUTO_PROFILE)) try { rotate(); } catch(IOException e) { AppLog.e("rec","rotate failed",e); } } } // acceptance seam: another thread's write rotated the file right before this raw record
         JSONObject stepData=action.equals("smart.session.step") ? result.optJSONObject("data") : null;
         boolean idle=stepData!=null && result.optBoolean("ok") && "idle".equals(stepData.optString("action")); // an idle scheduler step is no event: nothing was sent
+        if(action.equals("smart.session.step") && smartSessionOn && result.optBoolean("ok")) smartSessionView=sessionView(result,""); // before the write: a rotation inside it must resume with the state this very step produced
         int serial=idle ? -1 : record(event); // captured under the same lock as the raw write
         lastRecorded=idle ? null : event; lastSerial=serial;
         if(action.equals("read")) coverageFact(argument,result,event,serial); // REQ-038.9: the fact follows the raw read it classifies
@@ -1409,7 +1410,7 @@ public final class ObdService extends Service {
     private final Map<String,Long> smartSessionDue=new HashMap<>();
     private JSONObject lastRecorded; private int lastSerial=-1; // worker: the record of the latest executeNow, null when it wrote none
     private int replaySessionDecoded, replaySessionUndecoded; // replay: session reads re-decoded offline, and those without a value
-    private static final String[] SESSION_STOP_REASONS={"user","disconnect","error","conflicting_work"};
+    private static final String[] SESSION_STOP_REASONS={"user","disconnect","error","conflicting_work","recording_lost"};
 
     private static List<String> stringList(JSONArray array) { List<String> list=new ArrayList<>(); for(int i=0;array!=null && i<array.length();i++) list.add(array.optString(i)); return list; }
     private void publishSessions(JSONObject view) { smartSessionView=view; set("smartSession",view); }
@@ -1498,11 +1499,20 @@ public final class ObdService extends Service {
     }
     /** REQ-040.6: the sessions ended on the core's own decision or an error; no traffic follows, every assumption is unconfirmed. */
     private void smartSessionHalted(String reason,JSONObject envelope) {
-        smartSessionOn=false; JSONObject view=sessionView(envelope,reason); JSONArray lines=view.optJSONArray("lines");
-        for(int i=0;lines!=null && i<lines.length();i++) { JSONObject line=lines.optJSONObject(i); if(line!=null && !"default".equals(line.optString("assumed"))) { put(line,"assumed","unconfirmed"); put(line,"close_confirmed",false); } } // nothing was sent to return them
-        publishSessions(view); AppLog.w("smart","sessions halted: "+reason);
+        smartSessionOn=false; JSONObject view=sessionView(envelope,reason); unconfirm(view);
+        recordSessionEnd(view,reason); publishSessions(view); AppLog.w("smart","sessions halted: "+reason);
     }
-    /** Worker. REQ-040.7: user stop, disconnect, conflicting work and the end of the run: 10 01 to every target the app assumes in a session, when the link allows it. */
+    /** Nothing was sent to return the sessions: no return is claimed, every assumption is unconfirmed. */
+    private static void unconfirm(JSONObject view) {
+        JSONArray lines=view.optJSONArray("lines");
+        for(int i=0;lines!=null && i<lines.length();i++) { JSONObject line=lines.optJSONObject(i); if(line!=null && !"default".equals(line.optString("assumed"))) { put(line,"assumed","unconfirmed"); put(line,"close_confirmed",false); } }
+    }
+    /** REQ-040.8: an end the core did not record itself (no core, no link, halted by another request) is written while the file is still open, before its session_end. */
+    private void recordSessionEnd(JSONObject view,String reason) {
+        JSONObject envelope=new JSONObject(), result=new JSONObject(), data=new JSONObject(); put(envelope,"type","action"); put(envelope,"action","smart.session.stop"); put(envelope,"argument","");
+        put(data,"reason",reason); put(data,"closes",new JSONArray()); put(data,"view",copyOf(view)); put(result,"ok",true); put(result,"data",data); put(envelope,"result",result); record(envelope);
+    }
+    /** Worker. REQ-040.7: user stop, disconnect, conflicting work, loss of the recording and the end of the run: 10 01 to every target the app assumes in a session, when the link allows it. */
     private void smartSessionStop(String token) {
         if(!smartSessionOn) return;
         smartSessionOn=false; String reason="error";
@@ -1512,8 +1522,8 @@ public final class ObdService extends Service {
             catch(Exception e) { AppLog.w("smart","session stop: "+e.getMessage()); }
         if(view==null) { // no core or no link: nothing was sent, so no return is claimed
             JSONObject last=smartSessionView; view=last==null ? new JSONObject() : copyOf(last); put(view,"running",false); put(view,"count",0); put(view,"reason",reason);
-            JSONArray lines=view.optJSONArray("lines"); if(lines==null) put(view,"lines",new JSONArray());
-            for(int i=0;lines!=null && i<lines.length();i++) { JSONObject line=lines.optJSONObject(i); if(line!=null && !"default".equals(line.optString("assumed"))) { put(line,"assumed","unconfirmed"); put(line,"close_confirmed",false); } }
+            if(view.optJSONArray("lines")==null) put(view,"lines",new JSONArray());
+            unconfirm(view); recordSessionEnd(view,reason);
         }
         publishSessions(view);
     }
@@ -1529,8 +1539,8 @@ public final class ObdService extends Service {
         JSONObject view;
         if(action.equals("smart.session.resume")) { if(data==null) return; view=copyOf(data); }
         else {
-            JSONObject stopped=data==null ? null : data.optJSONObject("stopped");
-            view=sessionView(result,action.equals("smart.session.stop") ? text(data,"reason") : text(stopped,"reason"));
+            JSONObject stopped=data==null ? null : data.optJSONObject("stopped"), ended=data==null ? null : data.optJSONObject("view");
+            view=ended!=null ? copyOf(ended) : sessionView(result,action.equals("smart.session.stop") ? text(data,"reason") : text(stopped,"reason")); // an end without the core carries its own view
             JSONObject read=data==null ? null : data.optJSONObject("read");
             if(read!=null) {
                 JSONObject decoded=new JSONObject(NativeCore.execute(core,"replay.read",read.toString())), value=decoded.optJSONObject("data");

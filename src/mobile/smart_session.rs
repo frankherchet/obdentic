@@ -155,6 +155,7 @@ impl<E: Exchange> MobileCore<E> {
                     Some("disconnect") => "disconnect",
                     Some("error") => "error",
                     Some("conflicting_work") => "conflicting_work",
+                    Some("recording_lost") => "recording_lost",
                     _ => return Err("unknown stop reason".into()),
                 };
                 match self.smart_sessions {

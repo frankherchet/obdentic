@@ -642,7 +642,7 @@ public class MainActivity extends Activity {
     static int smartSessionsAssumed(JSONObject state){JSONObject view=state.optJSONObject("smartSession");return view!=null&&view.optBoolean("running")&&!view.optBoolean("replay")&&!state.optString("mode","live").equals("replay")?view.optInt("count"):0;}
     static String sessionReason(String token){
         switch(token){case "user":return "vom Nutzer gestoppt";case "disconnect":return "Verbindung getrennt";case "error":return "Fehler, keine weitere Anforderung";case "conflicting_work":return "anderer Auftrag gestartet";
-            case "transport_uncertain":return "Adapterzustand unklar, Verbindung wird neu aufgebaut";case "run_ended":return "Smart-Analyse beendet";default:return token;}
+            case "transport_uncertain":return "Adapterzustand unklar, Verbindung wird neu aufgebaut";case "recording_lost":return "Aufzeichnung verloren";case "run_ended":return "Smart-Analyse beendet";default:return token;}
     }
     /** REQ-040.10: one line per ECU. Observed (what a response showed) and assumed (the app's decision) are separate statements; nothing here claims a state that was not observed, a diagnosis, a repair or a regeneration. */
     public static String smartSessionText(JSONObject state){

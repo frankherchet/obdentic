@@ -53,7 +53,7 @@ final class SmartSessionAcceptance {
     private static final class Link implements ObdService.Link {
         final ObdService.Link delegate; final ObdService service; final Method wire;
         final List<String> commands = Collections.synchronizedList(new ArrayList<>()); final List<Long> times = Collections.synchronizedList(new ArrayList<>());
-        volatile String target = ""; volatile boolean open = true, extended, stray, closed; volatile int activationNrc = -1; volatile int closedAt = -1;
+        volatile String target = ""; volatile boolean open = true, extended, stray, closed, rotateAfterActivation, resetRotation; volatile int activationNrc = -1; volatile int closedAt = -1;
         Link(ObdService service, ObdService.Link delegate) throws Exception {
             this.service = service; this.delegate = delegate;
             wire = ObdService.class.getDeclaredMethod("wire", String.class, String.class); wire.setAccessible(true);
@@ -68,11 +68,13 @@ final class SmartSessionAcceptance {
         public String exchange(String command, long timeoutMs) throws Exception {
             String compact = command.trim().replace(" ", "").toUpperCase(Locale.ROOT);
             if (!open || closed) throw new IOException("simulated link lost");
+            if (resetRotation) { resetRotation = false; service.rotateMs = 60L * 60 * 1000; }
             if (compact.startsWith("ATSH")) target = compact.substring(4);
             commands.add(target + ":" + compact); times.add(SystemClock.elapsedRealtime());
             String own = own(compact);
             if (own == null) return delegate.exchange(command, timeoutMs);
             try { wire.invoke(service, "TX", command); wire.invoke(service, "RX", own); } catch (Exception e) { throw new IOException(e); }
+            if (rotateAfterActivation && compact.equals("1003")) { rotateAfterActivation = false; resetRotation = true; service.rotateMs = 1000; } // the file is older than 1 s, so exactly one write rotates (the step's own record); the new file is younger, so no rotation recurses; the next request undoes it
             return own;
         }
         private String own(String c) {
@@ -96,7 +98,7 @@ final class SmartSessionAcceptance {
     }
 
     static void run(ObdService service, Context context) throws Exception {
-        File dir = new File(context.getFilesDir(), "recordings"); Set<String> before = names(dir);
+        File dir = new File(context.getFilesDir(), "recordings"); Set<String> before = names(dir); ObdServiceDir.dir = dir;
         VehicleStore savedStore = service.vehicles; ObdService.Connector savedConnector = service.connector;
         Boolean savedPermission = service.permissionOverride, savedBluetooth = service.bluetoothOverride;
         boolean savedAutoRecord = ObdService.autoRecordEnabled(context);
@@ -113,6 +115,7 @@ final class SmartSessionAcceptance {
             startActivatesNothingBeforeTheFirstPass(service, link[0]);
             sessionsRunDisplayRecordAndMaintain(service, link, dir);
             rotationResumesTheSessionsInTheNewFile(service, link, dir);
+            rotationDuringAStepResumesWithItsState(service, link, dir);
             transientRefusalRetriesWithBackoff(service, link);
             definitiveRefusal(service, link, dir);
             manualSessionAndSmartExcludeEachOther(service, link);
@@ -243,6 +246,29 @@ final class SmartSessionAcceptance {
     }
 
     /** REQ-040.8: a rotation inside a running Smart run continues the sessions in the next file; that file replays on its own. */
+    /** REQ-040.8: a rotation inside the activation step resumes with the state that step produced, not the one before it. */
+    private static void rotationDuringAStepResumesWithItsState(ObdService service, Link[] link, File dir) throws Exception {
+        Link l = link[0]; Set<String> known = names(dir);
+        l.rotateAfterActivation = true; // the link makes the next write rotate right after the activation answer: that write is the activation step's own record
+        service.startSmart(); waitFor(() -> smart(service).optBoolean("active"), "Smart started for the step rotation");
+        waitFor(() -> sessionLine(service) != null && "extended".equals(sessionLine(service).optString("assumed")), "the session is held");
+        service.rotateMs = 60L * 60 * 1000; SystemClock.sleep(500);
+        service.stopSmart(); waitFor(() -> !smart(service).optBoolean("active"), "Smart stopped");
+        List<String> files = new ArrayList<>(names(dir)); files.removeIf(n -> !n.endsWith("-auto.jsonl")); Collections.sort(files);
+        int activated = -1; // the latest file with an activation is this run's (earlier runs' files sort before it)
+        for (int i = 0; i < files.size(); i++) if (sessionEvent(read(new File(dir, files.get(i))), "activate") != null) activated = i;
+        require(activated >= 0 && activated + 1 < files.size(), "the activation step is in a file that rotated: " + files);
+        JSONObject resume = null;
+        for (JSONObject e : read(new File(dir, files.get(activated + 1)))) if ("smart.session.resume".equals(e.optString("action"))) { resume = resultData(e); break; }
+        require(resume != null && resume.optJSONArray("lines").length() == 1 && "extended".equals(resume.optJSONArray("lines").optJSONObject(0).optString("assumed")), "REQ-040.8 the file after the activation step resumes with the activated session: " + resume);
+    }
+    private static String endRecordedBeforeSessionEnd(List<JSONObject> events) {
+        int end = -1; for (int i = 0; i < events.size(); i++) if ("session_end".equals(events.get(i).optString("type"))) end = i;
+        if (end < 0) return null;
+        for (int i = end - 1; i >= 0; i--) { JSONObject e = events.get(i); if ("smart.session.stop".equals(e.optString("action"))) return resultData(e).optString("reason"); }
+        return null;
+    }
+    private static final class ObdServiceDir { static File dir; }
     private static void rotationResumesTheSessionsInTheNewFile(ObdService service, Link[] link, File dir) throws Exception {
         Link l = link[0];
         l.activationNrc = -1; service.rotateMs = 60L * 60 * 1000;
@@ -355,12 +381,14 @@ final class SmartSessionAcceptance {
         Link l = link[0];
         service.startSmart(); waitFor(() -> smart(service).optBoolean("active"), "Smart started");
         waitFor(() -> sessionLine(service) != null && "extended".equals(sessionLine(service).optString("assumed")), "the session is held");
+        String lostName = service.snapshot().optString("autoRecording");
         service.stopRecording();
         waitFor(() -> !smart(service).optBoolean("active"), "the loss of the recording ends Smart");
         waitFor(() -> !service.snapshot().optJSONObject("smartSession").optBoolean("running"), "sessions ended");
         waitFor(() -> !l.extended, "the session returned");
         String reason = service.snapshot().optJSONObject("smartSession").optString("reason");
-        require(reason.equals("error") || reason.equals("user"), "REQ-040.7 the sessions end with a reason: " + reason);
+        require(reason.equals("recording_lost") && MainActivity.smartSessionText(service.snapshot()).contains("Aufzeichnung verloren"), "REQ-040.7 the loss of the recording keeps its own reason and text: " + reason);
+        require("recording_lost".equals(endRecordedBeforeSessionEnd(read(new File(ObdServiceDir.dir, lostName)))), "REQ-040.8 the recorded stop is recording_lost");
         int after = l.commands.size(); SystemClock.sleep(2500);
         require(sessionTrafficSince(l, after).isEmpty(), "REQ-040.7 no session traffic after the end: " + sessionTrafficSince(l, after));
     }
@@ -389,7 +417,9 @@ final class SmartSessionAcceptance {
         Link l = link[0];
         service.startSmart(); waitFor(() -> smart(service).optBoolean("active"), "Smart started");
         waitFor(() -> sessionLine(service) != null && "extended".equals(sessionLine(service).optString("assumed")), "the session is held");
+        String lost = service.snapshot().optString("autoRecording");
         l.drop();
+        waitFor(() -> endRecordedBeforeSessionEnd(read(new File(ObdServiceDir.dir, lost))) != null, "REQ-040.8 a lost link records the end of the sessions before session_end");
         waitFor(() -> !smart(service).optBoolean("active") && "error".equals(service.snapshot().optString("phase")), "the lost link ends Smart");
         require(!service.snapshot().optJSONObject("smartSession").optBoolean("running") && MainActivity.smartSessionsAssumed(service.snapshot()) == 0, "REQ-040.7 no assumed session on a lost link");
         JSONObject lines = service.snapshot().optJSONObject("smartSession");
@@ -416,6 +446,8 @@ final class SmartSessionAcceptance {
         JSONArray shown = ended.optJSONArray("lines");
         for (int i = 0; shown != null && i < shown.length(); i++) require(!"extended".equals(shown.optJSONObject(i).optString("assumed")), "REQ-040.6 every assumption is unconfirmed: " + shown);
         waitFor(() -> new File(dir, name).isFile() && transportEvent(read(new File(dir, name))), "the stop-all is recorded");
+        waitFor(() -> endRecordedBeforeSessionEnd(read(new File(dir, name))) != null, "REQ-040.8 the end of the sessions is recorded before session_end");
+        require("transport_uncertain".equals(endRecordedBeforeSessionEnd(read(new File(dir, name)))), "REQ-040.6 the recorded end names the transport stop: " + endRecordedBeforeSessionEnd(read(new File(dir, name))));
         connect(service); Link fresh = link[0];
         SystemClock.sleep(3000);
         require(fresh != l && count(fresh, "1003") == 0 && !smart(service).optBoolean("active"), "REQ-040.6 the reconnection is clean and starts no session: " + fresh.commands);
