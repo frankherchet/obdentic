@@ -24,7 +24,7 @@ const MAINTENANCE_PERIOD: Duration = TESTER_PRESENT_INTERVAL;
 const BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(4)];
 const COOL_DOWN: Duration = Duration::from_secs(60);
 /// The same request is not repeated while its late answer may still arrive (REQ-040.4).
-const REPEAT_WINDOW: Duration = Duration::from_secs(2);
+const REPEAT_WINDOW: Duration = super::LATE_ANSWER_WINDOW;
 pub(crate) const MAX_SESSIONS: usize = 3;
 /// Maintenance costs averaged for admission (header switch plus tester present, REQ-040.11).
 const COST_WINDOW: usize = 8;

@@ -58,8 +58,9 @@ pub trait Exchange: Send {
 #[cfg(test)]
 mod acceptance_tests;
 
-/// How long the answer of an unanswered Smart session request is still expected (REQ-040.4).
-const LATE_ANSWER_WINDOW: Duration = Duration::from_secs(2);
+/// How long the answer of an unanswered Smart session request is still expected (REQ-040.4). The scheduler
+/// uses the same window to suppress repeats, measured from the same completion instant.
+pub(crate) const LATE_ANSWER_WINDOW: Duration = Duration::from_secs(2);
 
 /// An unanswered Smart request whose answer may still arrive outside a request.
 struct LateAnswer {

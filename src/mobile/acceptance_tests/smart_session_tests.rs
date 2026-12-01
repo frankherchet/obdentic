@@ -1481,6 +1481,30 @@ fn req_040_6_new_run_retains_failed_conflict_return() {
     assert_eq!(d.requests(), ["7E0:1001"]);
 }
 
+// REQ-040.6: a pending return never sends on a link that became uncertain; a new run is refused.
+#[test]
+fn req_040_6_pending_return_sends_nothing_on_an_uncertain_link() {
+    let mut d = drive();
+    d.step(0, engine_held(&d, 0));
+    d.requests();
+    d.probe
+        .script("1001\r", Some("7E0"), Behavior::reply(&["NO DATA"]));
+    run(&mut d.core, "smart.session.stop", "");
+    d.requests();
+    d.probe.arrive(&["7E9 03 7F 10 11"]);
+    let mark = d.probe.len();
+    assert_eq!(run(&mut d.core, "smart.session.start", "")["ok"], true);
+    let report = d.step(2_000, engine_held(&d, 2_000));
+    assert_eq!(
+        report["stopped"]["reason"], "transport_uncertain",
+        "{report}"
+    );
+    assert!(d.probe.wires_since(mark).is_empty());
+    let refused = run(&mut d.core, "smart.session.step", "{}");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(d.probe.wires_since(mark).is_empty());
+}
+
 // REQ-040.7, REQ-036.1: other functional work ends Smart before it runs: `10 01` first, then the work.
 #[test]
 fn req_040_7_conflicting_work_ends_smart_before_it_runs() {

@@ -18,7 +18,7 @@
 use super::*;
 use crate::elm::ElmExchange;
 use crate::mobile::register::{Assumed, Isolation, Observed};
-use crate::mobile::{execute_nonblocking, Exchanged, PlatformExchange};
+use crate::mobile::{execute_nonblocking, Exchanged, PlatformExchange, LATE_ANSWER_WINDOW};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 const S3_MS: u64 = 5_000;
@@ -1566,6 +1566,37 @@ fn req_040_4_late_frames_need_the_exact_echo() {
     probe.arrive(&["7E8 05 62 16 28 0B 54"]);
     assert!(send(&mut link, "ATI\r").is_ok());
     assert!(!link.transport_uncertain());
+}
+
+// REQ-040.4: the transport's late-frame deadline is the completion instant plus the shared window, the same
+// deadline the scheduler suppresses repeats until; two distinguishable requests keep their own deadlines.
+#[test]
+fn req_040_4_late_deadline_is_completion_plus_two_seconds_per_request() {
+    assert_eq!(LATE_ANSWER_WINDOW, Duration::from_secs(2));
+    let (mut link, probe) = late_link();
+    probe.advance_ms(300);
+    let first = link.expect_late_answer("7E8", 0x10, &[0x50, 0x03]);
+    probe.advance_ms(700);
+    let second = link.expect_late_answer("7E8", 0x22, &[0x62, 0x13, 0x56]);
+    assert_eq!(second - first, Duration::from_millis(700));
+    // 1 999 ms after the first completion: its frame is still attributed; the second request stays expected.
+    probe.advance_ms(1_299);
+    probe.arrive(&["7E8 06 50 03 00 32 01 F4"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert!(!link.transport_uncertain());
+    // The second request's frame is still inside its own window one millisecond after the first one ended.
+    probe.advance_ms(2);
+    probe.arrive(&["7E8 05 62 13 56 00 64"]);
+    assert!(send(&mut link, "ATI\r").is_ok());
+    assert!(!link.transport_uncertain());
+    // Exactly completion + 2 s: the window is over and a frame is no longer attributable.
+    let (mut link, probe) = late_link();
+    probe.advance_ms(300);
+    link.expect_late_answer("7E8", 0x10, &[0x50, 0x03]);
+    probe.advance_ms(2_000);
+    probe.arrive(&["7E8 06 50 03 00 32 01 F4"]);
+    assert!(send(&mut link, "ATI\r").is_err());
+    assert!(link.transport_uncertain());
 }
 
 // REQ-040.4, REQ-040.6: an unclean resynchronisation makes shared state
