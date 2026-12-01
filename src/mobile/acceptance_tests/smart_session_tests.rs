@@ -1794,3 +1794,17 @@ fn req_040_8_rejected_and_unanswered_session_reads_replay_without_a_value() {
         assert!(replayed["data"]["value"].is_null(), "{replayed}");
     }
 }
+
+// REQ-040.7/.8: the loss of the recording is its own stop reason, never folded into "error".
+#[test]
+fn req_040_8_recording_lost_is_a_stop_reason_of_its_own() {
+    let mut d = drive();
+    d.pump(0, &engine_held);
+    let stopped = run(
+        &mut d.core,
+        "smart.session.stop",
+        r#"{"reason":"recording_lost"}"#,
+    );
+    assert_eq!(stopped["ok"], true, "{stopped}");
+    assert_eq!(stopped["data"]["reason"], "recording_lost", "{stopped}");
+}
