@@ -561,27 +561,45 @@ pub(super) fn replay_read(recorded: &Value, key: &str) -> Result<Value, String> 
     validate_applicability(&catalog, target_id, definition)?;
     let target = target_from_catalog(&catalog, target_id)?;
     if definition.requires_extended_session() {
-        let uds = recorded
-            .get("uds")
-            .ok_or("session-required Knowledge replay is missing read-time UDS state")?;
-        if uds.get("state").and_then(Value::as_str) != Some("active")
-            || uds.get("active").and_then(Value::as_bool) != Some(true)
-            || uds.get("target").and_then(Value::as_str) != Some(target.header().as_str())
-            || uds.get("responder").and_then(Value::as_str)
-                != Some(target.response_header().as_str())
-            || !uds
-                .get("signals")
-                .and_then(Value::as_array)
-                .is_some_and(|signals| {
-                    signals
-                        .iter()
-                        .any(|id| id.as_str() == Some(definition.id()))
-                })
-        {
-            return Err(
-                "session-required Knowledge replay was not read in its authorized ECU session"
-                    .into(),
-            );
+        if let Some(smart) = recorded.get("smart_session") {
+            // REQ-040.8: a Smart read states the validated target it was sent to and the state the app assumed.
+            let text = |field: &str| smart.get(field).and_then(Value::as_str);
+            if text("target") != Some(target.header().as_str())
+                || text("responder") != Some(target.response_header().as_str())
+                || text("assumed") != Some("extended")
+                || !matches!(
+                    text("observed"),
+                    Some("never" | "default" | "extended" | "not_extended" | "refused")
+                )
+            {
+                return Err(
+                    "session-required Knowledge replay was not read in a Smart session of its ECU"
+                        .into(),
+                );
+            }
+        } else {
+            let uds = recorded
+                .get("uds")
+                .ok_or("session-required Knowledge replay is missing read-time UDS state")?;
+            if uds.get("state").and_then(Value::as_str) != Some("active")
+                || uds.get("active").and_then(Value::as_bool) != Some(true)
+                || uds.get("target").and_then(Value::as_str) != Some(target.header().as_str())
+                || uds.get("responder").and_then(Value::as_str)
+                    != Some(target.response_header().as_str())
+                || !uds
+                    .get("signals")
+                    .and_then(Value::as_array)
+                    .is_some_and(|signals| {
+                        signals
+                            .iter()
+                            .any(|id| id.as_str() == Some(definition.id()))
+                    })
+            {
+                return Err(
+                    "session-required Knowledge replay was not read in its authorized ECU session"
+                        .into(),
+                );
+            }
         }
     }
     let response = recorded_evidence_payload(recorded, &target, definition)?;
@@ -597,6 +615,7 @@ pub(super) fn replay_read(recorded: &Value, key: &str) -> Result<Value, String> 
     for field in [
         "observations",
         "uds",
+        "smart_session",
         "uds_state_after_read",
         "uds_session_observations",
         "timestamp_ms",

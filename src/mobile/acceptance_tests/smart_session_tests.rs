@@ -851,7 +851,10 @@ fn req_040_5_nrc_table_signal_only_answers_have_no_session_effect() {
         let (mut d, read) = nrc_read(*code);
         assert_eq!(read["effect"], *effect, "NRC {code:02X}: {read}");
         assert_eq!(read["ok"], false);
-        assert!(read["read"].is_null(), "no value from a negative response");
+        assert!(
+            read["read"]["value"].is_null(),
+            "no value from a negative response"
+        );
         assert_eq!(d.entry(0).assumed, Assumed::Extended, "NRC {code:02X}");
         assert_eq!(d.entry(0).observed, Observed::Extended, "NRC {code:02X}");
         d.requests();
@@ -1681,4 +1684,127 @@ fn req_040_9_only_a_qualifying_read_counts_and_carries_both_states() {
     assert!(bad["read"].is_null(), "{bad}");
     assert_eq!(bad["ok"], false);
     assert_eq!(d.entry(0).assumed, Assumed::Extended);
+}
+
+// ------------------------------------------------------------------------------------------------------
+// REQ-040.8: recorded per-target events and offline replay
+// ------------------------------------------------------------------------------------------------------
+
+// REQ-040.8: a session read is reported with its raw observations and the observed and app-assumed state of the
+// target it was sent to; replaying that record decodes it offline with no adapter traffic, and a record that does
+// not name its validated target or an assumed extended session is refused.
+#[test]
+fn req_040_8_a_session_read_carries_its_target_and_states_and_replays_offline() {
+    let mut d = drive();
+    let activated = d.step(0, engine_now(&d, 0));
+    assert_eq!(activated["requested"], true, "{activated}");
+    let read = d.step(0, engine_now(&d, 0));
+    assert_eq!(read["requested"], false, "{read}");
+    let recorded = read["read"].clone();
+    assert_eq!(
+        recorded["smart_session"],
+        json!({"target":"7E0","responder":"7E8","observed":"extended","assumed":"extended"}),
+        "{read}"
+    );
+    assert_eq!(
+        recorded["observations"][0]["responses"][0]["responder"], "7E8",
+        "{recorded}"
+    );
+    let (mut offline, probe) = engaged();
+    let mark = probe.len();
+    let replayed = run(&mut offline, "replay.read", &recorded.to_string());
+    assert_eq!(replayed["ok"], true, "{replayed}");
+    assert_eq!(replayed["data"]["value"], recorded["value"], "{replayed}");
+    assert_eq!(replayed["data"]["replay"], true);
+    assert_eq!(replayed["data"]["smart_session"], recorded["smart_session"]);
+    assert!(
+        probe.wires_since(mark).is_empty(),
+        "replay used the adapter"
+    );
+    for (field, value) in [
+        ("target", "7E1"),
+        ("responder", "7E9"),
+        ("assumed", "default"),
+    ] {
+        let mut forged = recorded.clone();
+        forged["smart_session"][field] = json!(value);
+        let refused = run(&mut offline, "replay.read", &forged.to_string());
+        assert_eq!(refused["ok"], false, "{field}: {refused}");
+    }
+    let mut bare = recorded;
+    bare.as_object_mut().unwrap().remove("smart_session");
+    assert_eq!(
+        run(&mut offline, "replay.read", &bare.to_string())["ok"],
+        false,
+        "a session read without any session state does not replay"
+    );
+}
+
+// REQ-040.8: the first activation of a target in a Smart run is the session Smart requested for it, later ones
+// are retries or new episodes; a definitive refusal names the signals it leaves session-restricted (REQ-038.5).
+#[test]
+fn req_040_8_the_first_activation_is_the_request_and_a_refusal_lists_its_signals() {
+    let mut d = drive();
+    refuse_activation(&d.probe, 0x22, 1);
+    let first = d.step(0, engine_held(&d, 0));
+    assert_eq!(first["action"], "activate");
+    assert_eq!(first["requested"], true, "{first}");
+    assert_eq!(first["targets"][0]["standing"], "retry", "{first}");
+    assert_eq!(first["targets"][0]["wait_ms"], 2_000, "{first}");
+    let events = d.pump(2_000, &engine_held);
+    let retry = events
+        .iter()
+        .find(|event| event.action == "activate")
+        .expect("the retry");
+    assert_eq!(retry.report["requested"], false, "{}", retry.report);
+
+    let mut d = drive();
+    refuse_activation(&d.probe, 0x11, 1);
+    let refused = d.step(0, engine_held(&d, 0));
+    assert_eq!(
+        refused["session_restricted"][0]["signals"][0]["key"], SESSION_KEY,
+        "{refused}"
+    );
+    assert!(refused["session_restricted"][0]["signals"][0]["target_id"].is_string());
+}
+
+// REQ-040.8: a negative and an unanswered session read are recorded with their state too, so replay shows the
+// outcome (rejected with its code, no answer) and never a value.
+#[test]
+fn req_040_8_rejected_and_unanswered_session_reads_replay_without_a_value() {
+    let mut d = drive();
+    d.step(0, engine_now(&d, 0));
+    d.probe
+        .script(A, Some("7E0"), Behavior::reply(&[&negative(0x22, 0x22)]));
+    let rejected = d.step(0, engine_now(&d, 0));
+    assert_eq!(rejected["effect"], "busy", "{rejected}");
+    assert_eq!(rejected["read"]["status"], "unavailable", "{rejected}");
+    assert_eq!(rejected["read"]["nrc"], 0x22, "{rejected}");
+    assert!(rejected["read"]["value"].is_null());
+    d.probe
+        .script(A, Some("7E0"), Behavior::reply(&["NO DATA"]));
+    let silent = d.step(0, engine_now(&d, 0));
+    assert_eq!(silent["effect"], "unanswered", "{silent}");
+    assert_eq!(silent["read"]["status"], "unavailable", "{silent}");
+    let (mut offline, _) = engaged();
+    for recorded in [&rejected["read"], &silent["read"]] {
+        let replayed = run(&mut offline, "replay.read", &recorded.to_string());
+        assert_eq!(replayed["ok"], true, "{replayed}");
+        assert_eq!(replayed["data"]["status"], "unavailable", "{replayed}");
+        assert!(replayed["data"]["value"].is_null(), "{replayed}");
+    }
+}
+
+// REQ-040.7/.8: the loss of the recording is its own stop reason, never folded into "error".
+#[test]
+fn req_040_8_recording_lost_is_a_stop_reason_of_its_own() {
+    let mut d = drive();
+    d.pump(0, &engine_held);
+    let stopped = run(
+        &mut d.core,
+        "smart.session.stop",
+        r#"{"reason":"recording_lost"}"#,
+    );
+    assert_eq!(stopped["ok"], true, "{stopped}");
+    assert_eq!(stopped["data"]["reason"], "recording_lost", "{stopped}");
 }

@@ -100,7 +100,7 @@ public final class ObdService extends Service {
             put(state,"message","Carly verbinden oder Demo starten");
             for (String key : new String[]{"devices","signals","profiles","values","selected","records"}) put(state,key,new JSONArray());
             put(state,"recording",""); put(state,"autoRecording",""); put(state,"vehicle",new JSONObject()); put(state,"diagnostics",new JSONObject());
-            put(state,"smart",idleSmart()); put(state,"component",new JSONObject()); put(state,"sessionCandidates",new JSONArray()); put(state,"knowledge",new JSONObject());
+            put(state,"smart",idleSmart()); put(state,"component",new JSONObject()); put(state,"sessionCandidates",new JSONArray()); put(state,"knowledge",new JSONObject()); put(state,"smartSession",new JSONObject());
             put(state,"gap",idleGap());
         }
         NotificationManager manager = getSystemService(NotificationManager.class);
@@ -306,7 +306,8 @@ public final class ObdService extends Service {
             JSONArray signals=state.optJSONArray("signals"); for(int i=0;i<signals.length();i++) signals.optJSONObject(i).remove("status");
         }
         synchronized(due) { due.clear(); }
-        synchronized(stateLock) { put(state,"smart",idleSmart()); put(state,"component",new JSONObject()); put(state,"sessionCandidates",new JSONArray()); gapChanges.clear(); put(state,"gap",idleGap()); }
+        synchronized(stateLock) { put(state,"smart",idleSmart()); put(state,"component",new JSONObject()); put(state,"sessionCandidates",new JSONArray()); put(state,"smartSession",new JSONObject()); gapChanges.clear(); put(state,"gap",idleGap()); }
+        smartSessionView=null; replaySessionDecoded=0; replaySessionUndecoded=0;
         gap.reset(); gapOpen=false; gapOutcome=""; gapProbes=0; // REQ-037.2: a fresh initialization starts without a gap and without a history of successful signals
     }
     private void initialize(int token) throws Exception {
@@ -420,11 +421,11 @@ public final class ObdService extends Service {
         AppLog.i("conn","disconnect requested (mode "+mode+")");
         policy.stop(); main.removeCallbacks(retryTick); pendingProfile=""; sessionAddress=""; // REQ-020.4
         ++generation; stopScan(); Link active=transport; transport=null;
-        boolean leave;
-        synchronized(stateLock) { JSONObject uds=state.optJSONObject("uds"); leave=!knowledgeJob && (udsJob || (uds!=null && uds.optBoolean("active"))); }
+        boolean leave, manual, smartSessions=smartSessionOn;
+        synchronized(stateLock) { JSONObject uds=state.optJSONObject("uds"); manual=!knowledgeJob && (udsJob || (uds!=null && uds.optBoolean("active"))); leave=manual || (!knowledgeJob && smartSessions); }
         if(!leave && active!=null) active.close();
         if(leave) worker.execute(() -> {
-            try { if(core!=0) execute("uds.disable",""); } catch(Exception ignored) { /* a lost link stops tester present */ }
+            try { if(core!=0) { smartSessionStop("disconnect"); /* REQ-040.7: 10 01 to every assumed session while the link is still open */ if(manual) execute("uds.disable",""); } } catch(Exception ignored) { /* a lost link stops tester present */ }
             finally { if(active!=null) active.close(); }
         });
         busy=false; worker.execute(() -> { closeRecording("disconnected","Verbindung getrennt"); gapReset(); }); set("phase","disconnected"); message("Getrennt"); stopForeground(STOP_FOREGROUND_REMOVE); releaseWakeLock();
@@ -449,7 +450,7 @@ public final class ObdService extends Service {
     }
     /** REQ-029.2: every job (not the per-second reads) is logged with its duration. */
     private JSONObject execute(String action,String argument) throws Exception {
-        if(action.equals("read")) return executeNow(action,argument);
+        if(action.equals("read") || action.equals("smart.session.step")) return executeNow(action,argument);
         if(action.equals("uds.tick")) { // REQ-029.8: every ~2 s in an extended session; only a problem is worth a line
             JSONObject result=executeNow(action,argument); JSONObject uds=result.optJSONObject("uds"); String problem=result.optString("error","");
             if(problem.isEmpty() && uds!=null && !uds.isNull("error")) problem=uds.optString("error");
@@ -475,10 +476,17 @@ public final class ObdService extends Service {
         }
         JSONObject event=new JSONObject(); put(event,"type","action"); put(event,"action",action); put(event,"argument",argument); put(event,"result",result);
         if(rotateBeforeRead && action.equals("read")) { rotateBeforeRead=false; synchronized(recordLock) { if(writer!=null && recordingProfile.equals(AUTO_PROFILE)) try { rotate(); } catch(IOException e) { AppLog.e("rec","rotate failed",e); } } } // acceptance seam: another thread's write rotated the file right before this raw record
-        int serial=record(event); // captured under the same lock as the raw write
+        JSONObject stepData=action.equals("smart.session.step") ? result.optJSONObject("data") : null;
+        boolean idle=stepData!=null && result.optBoolean("ok") && "idle".equals(stepData.optString("action")); // an idle scheduler step is no event: nothing was sent
+        if(action.equals("smart.session.step") && smartSessionOn && result.optBoolean("ok")) smartSessionView=sessionView(result,""); // before the write: a rotation inside it must resume with the state this very step produced
+        int serial=idle ? -1 : record(event); // captured under the same lock as the raw write
+        lastRecorded=idle ? null : event; lastSerial=serial;
         if(action.equals("read")) coverageFact(argument,result,event,serial); // REQ-038.9: the fact follows the raw read it classifies
         Link active = transport; if(mode.equals("live") && active != null && !active.isOpen()) throw new IOException("BLE-Verbindung beendet; bitte neu verbinden");
-        if(result.optBoolean("transport_uncertain")) throw new IOException("Unzugeordnete Adapterantwort; Verbindung wird neu aufgebaut"); // REQ-040.6: stop-all; fail() closes the link, the reconnection creates a new core with full initialisation
+        if(result.optBoolean("transport_uncertain")) { // REQ-040.6: stop-all; fail() closes the link, the reconnection creates a new core with full initialisation
+            if(smartSessionOn) smartSessionHalted("transport_uncertain",result); // whichever request met the uncertainty: no 10 01, every assumption unconfirmed
+            throw new IOException("Unzugeordnete Adapterantwort; Verbindung wird neu aufgebaut");
+        }
         return result;
     }
     /** #256: a Knowledge signal can share its semantic with a standard PID (or with another ECU's signal), so its id here is the core's key; the semantic stays as "meaning" for labels. */
@@ -751,6 +759,7 @@ public final class ObdService extends Service {
                 record(header);
                 if(writer==null) return false;
                 if(smartOn) smartResume(); // REQ-036.5: every file of a running analysis starts with the set it continues
+                smartSessionResume(); // REQ-040.8: and with the sessions it continues
                 gapResume(); // REQ-037.3: every file of an open gap starts with it
                 coverageResume(carried); // REQ-038.9: every file of a running Smart run starts with the part it continues
             }
@@ -924,6 +933,7 @@ public final class ObdService extends Service {
                             updateValue(event.optString("argument"),decoded); result=decoded;
                         }
                         else if(action.equals("catalog")) { applyCatalog(result); continue; } // REQ-028.10: automatic files start before the handshake
+                        else if(action.startsWith("smart.session.")) { replaySmartSession(action,event); continue; } // REQ-040.8: shown and re-decoded from the file, never sent
                         else if(action.equals("smart.plan")) { replaySmart(event); continue; } // REQ-039.8: shown from the file, never sent
                         else if(action.equals("measurement.gap")) { replayGap(event); continue; } // REQ-037.3: shown from the file, never sent
                         else if(action.equals("component.apply")) { JSONObject applied=result.optJSONObject("data"); if(applied!=null) { put(applied,"replay",true); set("component",applied); } continue; }
@@ -1236,6 +1246,7 @@ public final class ObdService extends Service {
         JSONObject argument=new JSONObject(); put(argument,"unsupported",smartUnsupported());
         smartVersions=coverageCore("smart.plan.start",argument); // REQ-039.3: the core builds the catalog itself; the app only reports unsupported PIDs
         if(smartVersions==null) { smartEnd("Planer nicht gestartet: kein Abdeckungslauf","error",true); message("Smart-Analyse nicht gestartet: Aufzeichnung oder Abdeckungslauf nicht verfügbar"); return; }
+        smartSessionStart(); // REQ-040.1: only here, after the user started this live run; never in demo or replay, at connect or reconnect
         smartStep();
         if(smartRunning) message("Smart-Analyse gestartet · Standard-Sitzung, nur Lesen"+(open ? "" : " · eigene Aufzeichnung (Dauer-Aufzeichnung ist aus)"));
     }
@@ -1256,9 +1267,10 @@ public final class ObdService extends Service {
         if(!profile.equals(AUTO_PROFILE)) return new String[]{"Benannte Aufnahme läuft","conflicting_work"};
         return null;
     }
-    private void smartTick() {
+    private void smartTick() throws Exception {
         if(!smartRunning) return;
         try { smartStep(); } catch(RuntimeException e) { AppLog.e("smart","step failed",e); smartEnd("Interner Fehler","error",true); }
+        if(smartRunning) smartSessionTick(); // REQ-040: at most one session request per poll, only inside the running Smart run
     }
     /**
      * One planning step (REQ-039.5): asks the core for the next selection once every signal of the previous one was attempted (at most
@@ -1272,6 +1284,7 @@ public final class ObdService extends Service {
         JSONObject plan=coverageCore("smart.plan.step",argument);
         if(plan==null) { smartEnd("Planer nicht verfügbar","error",true); return; }
         smartLastStep=mono;
+        smartSessionWants=stringList(plan.optJSONArray("session_wants")); smartSessionFirstPass=plan.optBoolean("first_pass_done"); // REQ-040.5: the planner says which session signals are unfinished and when the standard pass is done
         JSONArray chosen=new JSONArray(), selection=plan.optJSONArray("selection");
         for(int i=0;selection!=null && i<selection.length();i++) chosen.put(selection.optJSONObject(i).optString("key"));
         String selectionKey=chosen.toString(); boolean changedSelection=!selectionKey.equals(smartSelection);
@@ -1345,6 +1358,7 @@ public final class ObdService extends Service {
      */
     private void smartEnd(String reason,String token,boolean closeOwned) {
         if(!smartRunning) return;
+        smartSessionStop(token); // REQ-040.7: the sessions return to the standard session first, while the link may still carry the requests
         smartOn=false; // before the stop events: a rotation inside record() must not resume this analysis in the new file
         JSONArray saved=smartSaved==null ? new JSONArray() : smartSaved;
         selectSignals(saved); // the user's own selection, restored before the stop events: a rotation inside those writes must start its header with it; nothing the planner chose was ever stored
@@ -1386,6 +1400,155 @@ public final class ObdService extends Service {
         }
         JSONArray selected=data.optJSONArray("selected"); if(selected!=null) selectSignals(selected);
         changed();
+    }
+    // ---- #396 (REQ-040.1/.5/.7/.8/.9/.10): Smart's extended sessions, scheduled by the core, shown per ECU, recorded and replayed -----
+    /** A successful smart.session.start and no stop since. The worker writes it; disconnect() reads it to return the sessions while the link is still open. */
+    private volatile boolean smartSessionOn;
+    private volatile JSONObject smartSessionView; // the latest published view: immutable once published, read when a recording rotates
+    private List<String> smartSessionWants=new ArrayList<>(); private boolean smartSessionFirstPass; // worker only, from the latest planner step
+    private final Set<String> smartSessionSettled=new HashSet<>(), smartSessionRefusals=new HashSet<>(); // signals needing no more reads this run; targets whose refusal is already in the ledger
+    private final Map<String,Long> smartSessionDue=new HashMap<>();
+    private JSONObject lastRecorded; private int lastSerial=-1; // worker: the record of the latest executeNow, null when it wrote none
+    private int replaySessionDecoded, replaySessionUndecoded; // replay: session reads re-decoded offline, and those without a value
+    private static final String[] SESSION_STOP_REASONS={"user","disconnect","error","conflicting_work","recording_lost"};
+
+    private static List<String> stringList(JSONArray array) { List<String> list=new ArrayList<>(); for(int i=0;array!=null && i<array.length();i++) list.add(array.optString(i)); return list; }
+    private void publishSessions(JSONObject view) { smartSessionView=view; set("smartSession",view); }
+    /** Worker. REQ-040.1: once, right after the user's live Smart run began. The core refuses it when no such run, no initialised engine target or a manual session exists; nothing is sent here. */
+    private void smartSessionStart() {
+        smartSessionOn=false; smartSessionWants=new ArrayList<>(); smartSessionFirstPass=false; smartSessionSettled.clear(); smartSessionRefusals.clear(); smartSessionDue.clear(); smartSessionView=null;
+        set("smartSession",new JSONObject());
+        if(!mode.equals("live") || core==0) return;
+        if(copyOf("sessionCandidates").length()==0) return; // no session-flagged Knowledge signal of an identified ECU: this run reads in the standard session only
+        try {
+            JSONObject result=execute("smart.session.start","");
+            if(result.optBoolean("ok")) { smartSessionOn=true; publishSessions(sessionView(result,"")); }
+            else {
+                String why=result.optString("error","Sitzungen nicht verfügbar"); JSONObject view=new JSONObject();
+                put(view,"running",false); put(view,"count",0); put(view,"lines",new JSONArray()); put(view,"refusal",why); publishSessions(view); AppLog.i("smart","sessions not started: "+why);
+            }
+        } catch(Exception e) { AppLog.e("smart","session start failed",e); fail(generation,e); }
+    }
+    /** The view of the sessions from one core envelope: one line per Smart-owned target with its observed state, the app's assumption, isolation and the scheduler's standing. A non-empty reason marks the end. */
+    private static JSONObject sessionView(JSONObject envelope,String reason) {
+        JSONObject data=envelope.optJSONObject("data"), uds=envelope.optJSONObject("uds");
+        JSONArray entries=uds==null ? null : uds.optJSONArray("targets"), slots=data==null ? null : data.optJSONArray("targets"), restricted=data==null ? null : data.optJSONArray("session_restricted"), closes=data==null ? null : data.optJSONArray("closes");
+        Map<String,JSONObject> lines=new LinkedHashMap<>();
+        for(int i=0;entries!=null && i<entries.length();i++) {
+            JSONObject entry=entries.optJSONObject(i); if(entry==null || !"smart".equals(entry.optString("owner"))) continue;
+            JSONObject line=new JSONObject(); put(line,"request",entry.optString("target")); put(line,"responder",entry.optString("responder"));
+            for(String name:new String[]{"observed","nrc","observed_age_ms","assumed","isolation","maintained_age_ms"}) if(entry.has(name) && !entry.isNull(name)) put(line,name,entry.opt(name));
+            lines.put(entry.optString("target")+"|"+entry.optString("responder"),line);
+        }
+        for(int i=0;slots!=null && i<slots.length();i++) {
+            JSONObject slot=slots.optJSONObject(i); if(slot==null) continue; String id=slot.optString("request")+"|"+slot.optString("responder"); JSONObject line=lines.get(id);
+            if(line==null) { line=new JSONObject(); put(line,"request",slot.optString("request")); put(line,"responder",slot.optString("responder")); put(line,"observed","never"); put(line,"assumed","default"); lines.put(id,line); }
+            for(String name:new String[]{"standing","wait_ms","failures","closing","capacity_limited"}) if(slot.has(name) && !slot.isNull(name)) put(line,name,slot.opt(name));
+        }
+        for(int i=0;restricted!=null && i<restricted.length();i++) {
+            JSONObject refusal=restricted.optJSONObject(i), target=refusal==null ? null : refusal.optJSONObject("target"); if(target==null) continue;
+            JSONObject line=lines.get(target.optString("request")+"|"+target.optString("responder")); if(line!=null) put(line,"refused_code",refusal.optInt("response_code"));
+        }
+        for(int i=0;closes!=null && i<closes.length();i++) {
+            JSONObject close=closes.optJSONObject(i), target=close==null ? null : close.optJSONObject("target"); if(target==null) continue;
+            JSONObject line=lines.get(target.optString("request")+"|"+target.optString("responder")); if(line!=null) put(line,"close_confirmed",close.optBoolean("confirmed"));
+        }
+        int assumed=0; JSONArray array=new JSONArray();
+        for(JSONObject line:lines.values()) { if("extended".equals(line.optString("assumed"))) assumed++; array.put(line); }
+        JSONObject view=new JSONObject(); put(view,"running",reason.isEmpty()); put(view,"count",reason.isEmpty() ? assumed : 0); put(view,"lines",array); put(view,"reason",reason);
+        return view;
+    }
+    /** Worker. One scheduler step per poll inside the running Smart run: the core picks at most one request (maintenance first), the app records the event and the ledger facts. */
+    private void smartSessionTick() throws Exception {
+        if(!smartSessionOn) return;
+        long now=SystemClock.elapsedRealtime(); JSONArray needed=new JSONArray();
+        for(String key:smartSessionWants) {
+            if(smartSessionSettled.contains(key)) continue;
+            Long due=smartSessionDue.get(key); JSONObject want=new JSONObject(); put(want,"key",key); put(want,"priority",1); put(want,"due_in_ms",due==null ? 0 : Math.max(0,due-now)); needed.put(want);
+        }
+        JSONObject argument=new JSONObject(); put(argument,"first_pass_done",smartSessionFirstPass); put(argument,"needed",needed);
+        JSONObject result=execute("smart.session.step",argument.toString());
+        JSONObject record=lastRecorded; int serial=lastSerial; // before any further execute
+        JSONObject report=result.optJSONObject("data");
+        if(!result.optBoolean("ok") || report==null) { smartSessionHalted("error",result); return; }
+        JSONArray rejected=report.optJSONArray("rejected");
+        for(int i=0;rejected!=null && i<rejected.length();i++) { JSONObject item=rejected.optJSONObject(i); if(item!=null && !item.isNull("key")) smartSessionSettled.add(item.optString("key")); } // REQ-040.12: not an eligible engine session signal: never needed
+        String signal=text(report,"signal");
+        if(report.optString("action").equals("read") && !signal.isEmpty()) {
+            smartSessionDue.put(signal,SystemClock.elapsedRealtime()+PollSchedule.DEFAULT_PERIOD_MS);
+            JSONObject read=report.optJSONObject("read");
+            if(read!=null && record!=null) { JSONObject fact=new JSONObject(); put(fact,"ok",true); put(fact,"data",read); coverageFact(signal,fact,record,serial); } // REQ-040.9: counts only as a decoded read of the owning ECU, with the states of the read
+            String effect=report.optString("effect"); JSONObject resolved=report.optJSONObject("resolved");
+            if(effect.equals("unsupported") || effect.equals("restricted") || effect.equals("rejected")) smartSessionSettled.add(signal);
+            if(resolved!=null && resolved.optString("outcome").equals("signal_only")) smartSessionSettled.add(resolved.optString("signal"));
+            if(effect.equals("value")) smartSkipped.remove(signal); // it was announced as session-restricted before sessions existed
+        }
+        JSONArray refusals=report.optJSONArray("session_restricted");
+        for(int i=0;record!=null && refusals!=null && i<refusals.length();i++) { // REQ-038.5: a definitive refusal leaves the target's signals session-restricted in the ledger
+            JSONObject refusal=refusals.optJSONObject(i), target=refusal==null ? null : refusal.optJSONObject("target");
+            if(target==null || !smartSessionRefusals.add(target.optString("request")+"|"+target.optString("responder"))) continue;
+            JSONArray list=refusal.optJSONArray("signals");
+            for(int j=0;list!=null && j<list.length();j++) {
+                JSONObject item=list.optJSONObject(j); if(item==null) continue;
+                JSONObject data=new JSONObject(); put(data,"target_id",item.optString("target_id"));
+                JSONObject fact=new JSONObject(); put(fact,"ok",false); put(fact,"error",String.format(Locale.ROOT,"extended session refused by the ECU (response code 0x%02X)",refusal.optInt("response_code"))); put(fact,"data",data);
+                coverageFact(item.optString("key"),fact,record,serial);
+            }
+        }
+        publishSessions(sessionView(result,""));
+    }
+    /** REQ-040.6: the sessions ended on the core's own decision or an error; no traffic follows, every assumption is unconfirmed. */
+    private void smartSessionHalted(String reason,JSONObject envelope) {
+        smartSessionOn=false; JSONObject view=sessionView(envelope,reason); unconfirm(view);
+        recordSessionEnd(view,reason); publishSessions(view); AppLog.w("smart","sessions halted: "+reason);
+    }
+    /** Nothing was sent to return the sessions: no return is claimed, every assumption is unconfirmed. */
+    private static void unconfirm(JSONObject view) {
+        JSONArray lines=view.optJSONArray("lines");
+        for(int i=0;lines!=null && i<lines.length();i++) { JSONObject line=lines.optJSONObject(i); if(line!=null && !"default".equals(line.optString("assumed"))) { put(line,"assumed","unconfirmed"); put(line,"close_confirmed",false); } }
+    }
+    /** REQ-040.8: an end the core did not record itself (no core, no link, halted by another request) is written while the file is still open, before its session_end. */
+    private void recordSessionEnd(JSONObject view,String reason) {
+        JSONObject envelope=new JSONObject(), result=new JSONObject(), data=new JSONObject(); put(envelope,"type","action"); put(envelope,"action","smart.session.stop"); put(envelope,"argument","");
+        put(data,"reason",reason); put(data,"closes",new JSONArray()); put(data,"view",copyOf(view)); put(result,"ok",true); put(result,"data",data); put(envelope,"result",result); record(envelope);
+    }
+    /** Worker. REQ-040.7: user stop, disconnect, conflicting work, loss of the recording and the end of the run: 10 01 to every target the app assumes in a session, when the link allows it. */
+    private void smartSessionStop(String token) {
+        if(!smartSessionOn) return;
+        smartSessionOn=false; String reason="error";
+        for(String known:SESSION_STOP_REASONS) if(known.equals(token)) reason=known;
+        JSONObject view=null;
+        if(core!=0) try { JSONObject argument=new JSONObject(); put(argument,"reason",reason); view=sessionView(execute("smart.session.stop",argument.toString()),reason); }
+            catch(Exception e) { AppLog.w("smart","session stop: "+e.getMessage()); }
+        if(view==null) { // no core or no link: nothing was sent, so no return is claimed
+            JSONObject last=smartSessionView; view=last==null ? new JSONObject() : copyOf(last); put(view,"running",false); put(view,"count",0); put(view,"reason",reason);
+            if(view.optJSONArray("lines")==null) put(view,"lines",new JSONArray());
+            unconfirm(view); recordSessionEnd(view,reason);
+        }
+        publishSessions(view);
+    }
+    /** Caller holds recordLock when a file rotates: the new file starts with the sessions it continues. */
+    private void smartSessionResume() {
+        JSONObject view=smartSessionView; if(view==null || !smartSessionOn) return;
+        JSONObject envelope=new JSONObject(), result=new JSONObject(); put(envelope,"type","action"); put(envelope,"action","smart.session.resume"); put(envelope,"argument","");
+        put(result,"ok",true); put(result,"data",copyOf(view)); put(envelope,"result",result); record(envelope);
+    }
+    /** REQ-040.8: shows a recorded session event from the file and re-decodes its read offline; nothing is sent. */
+    private void replaySmartSession(String action,JSONObject event) throws Exception {
+        JSONObject result=event.optJSONObject("result"), data=result==null ? null : result.optJSONObject("data"); if(result==null) return;
+        JSONObject view;
+        if(action.equals("smart.session.resume")) { if(data==null) return; view=copyOf(data); }
+        else {
+            JSONObject stopped=data==null ? null : data.optJSONObject("stopped"), ended=data==null ? null : data.optJSONObject("view");
+            view=ended!=null ? copyOf(ended) : sessionView(result,action.equals("smart.session.stop") ? text(data,"reason") : text(stopped,"reason")); // an end without the core carries its own view
+            JSONObject read=data==null ? null : data.optJSONObject("read");
+            if(read!=null) {
+                JSONObject decoded=new JSONObject(NativeCore.execute(core,"replay.read",read.toString())), value=decoded.optJSONObject("data");
+                if(decoded.optBoolean("ok") && value!=null && !value.isNull("value")) replaySessionDecoded++; else replaySessionUndecoded++;
+            }
+        }
+        put(view,"replay",true); put(view,"decoded",replaySessionDecoded); put(view,"undecoded",replaySessionUndecoded);
+        set("smartSession",view);
     }
     // ---- #339 (REQ-038.9): coverage facts in the recording ----------------------------------------------------------------------
     /** Worker thread. The run record of a new Smart run (part 1): the run id is a random token that names no vehicle or adapter. A run that cannot be recorded writes no facts at all. */
@@ -1443,6 +1606,8 @@ public final class ObdService extends Service {
         if(at==null && data!=null) at=data.optJSONObject("uds");
         if(at==null) at=result.optJSONObject("uds");
         String session=at!=null && at.optBoolean("active") ? "extended" : "default";
+        JSONObject smartRead=data==null ? null : data.optJSONObject("smart_session");
+        if(smartRead!=null) session="extended".equals(smartRead.optString("assumed")) ? "extended" : "default"; // REQ-040.9: a Smart session read counts with the state the app assumed when it was sent
         String vin; synchronized(stateLock) { JSONObject vehicle=state.optJSONObject("vehicle"); vin=vehicle==null ? "" : vehicle.optString("vin"); }
         boolean confirmed=mode.equals("live") && !vin.isEmpty() && vin.equals(selectedVin());
         JSONObject evidence=new JSONObject(); put(evidence,"at",read.optLong("at")); put(evidence,"offset_us",read.optLong("offset_us"));

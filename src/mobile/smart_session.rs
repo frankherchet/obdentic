@@ -4,7 +4,7 @@
 //! only signal keys, never an address, service or DID (REQ-040.3), and sessions exist only inside a user-started
 //! Smart run (REQ-040.1).
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -74,6 +74,8 @@ pub(super) struct SmartSessions {
     pub(super) scheduler: Scheduler,
     targets: HashMap<Key, (RequestTarget, ResponderIdentity)>,
     known: HashMap<(Key, String), Known>,
+    /// Targets for which Smart has requested a session in this run.
+    requested: HashSet<Key>,
 }
 
 fn target_json(key: &Key) -> Value {
@@ -103,6 +105,7 @@ struct Executed {
     read: Option<Value>,
     effect: Option<&'static str>,
     resolved: Option<(String, &'static str)>,
+    requested: bool,
     wake: Option<Instant>,
 }
 
@@ -152,6 +155,7 @@ impl<E: Exchange> MobileCore<E> {
                     Some("disconnect") => "disconnect",
                     Some("error") => "error",
                     Some("conflicting_work") => "conflicting_work",
+                    Some("recording_lost") => "recording_lost",
                     _ => return Err("unknown stop reason".into()),
                 };
                 match self.smart_sessions {
@@ -346,7 +350,7 @@ impl<E: Exchange> MobileCore<E> {
         let unsafe_transport = session.ensure_safe().is_err();
 
         let mut report = json!({
-            "action":executed.action,
+            "action":executed.action,"requested":executed.requested,
             "target":executed.key.as_ref().map(target_json),
             "signal":executed.signal,
             "ok":executed.ok,
@@ -369,7 +373,13 @@ impl<E: Exchange> MobileCore<E> {
         report["session_restricted"] = json!(smart
             .scheduler
             .refused()
-            .map(|(key, nrc)| json!({"target":target_json(key),"response_code":nrc}))
+            .map(|(key, nrc)| json!({
+                "target":target_json(key),"response_code":nrc,
+                // REQ-038.5: the signals of this target that the refusal leaves session-restricted.
+                "signals":smart.known.iter().filter(|((known, _), _)| known == key)
+                    .map(|((_, signal), known)| json!({"key":signal,"target_id":known.target_id}))
+                    .collect::<Vec<_>>(),
+            }))
             .collect::<Vec<_>>());
         report["targets"] = json!(smart
             .scheduler
@@ -509,6 +519,9 @@ async fn execute<E: Exchange>(
             };
             done.action = action;
             done.key = Some(key.clone());
+            // REQ-040.8: the first activation of a target in this run is the session Smart requested for it.
+            done.requested =
+                matches!(step, Step::Activate(_)) && smart.requested.insert(key.clone());
             let (target, responder) = smart.targets[key].clone();
             let started = session.clock_now();
             let result = uds
@@ -578,6 +591,12 @@ async fn execute<E: Exchange>(
             let known = &smart.known[&(key.clone(), signal.clone())];
             let definition = known.definition.clone();
             let did = definition.operation().did();
+            let (observed, assumed) = uds
+                .targets
+                .entry(&key.0, &key.1)
+                .map_or(("never", "default"), |entry| {
+                    (entry.observed.as_str(), entry.assumed_at(now).as_str())
+                });
             let started = session.clock_now();
             let result = uds
                 .smart_read(session, &definition, &target, &responder, now)
@@ -618,25 +637,35 @@ async fn execute<E: Exchange>(
                     done.effect = Some(note.effect);
                     done.resolved = note.resolved;
                     done.ok = read == ReadResult::Positive;
-                    if let (ReadResult::Positive, Ok(evidence), Some(catalog)) =
-                        (read, &result, catalog)
-                    {
-                        let outcome = super::knowledge::knowledge_outcome(
-                            signal,
-                            catalog,
-                            &known.target_id,
-                            &definition,
-                            Some(evidence.payload.clone()),
-                            None,
-                        );
-                        done.read = outcome.read_json(false).ok();
-                    }
                 }
                 None => {
                     // Answered, but neither a record of this DID nor a negative response to it: no session
                     // effect, no coverage.
                     done.effect = Some("rejected");
                     done.error = Some("session DID answered with an unusable record".into());
+                }
+            }
+            // REQ-040.8/.9: the recorded read carries its raw observations (offline re-decoding) and the
+            // observed and app-assumed state of its target when it was sent.
+            if let (Some(_), Some(catalog)) = (classified, catalog) {
+                let (payload, failure, observations) = match &result {
+                    Ok(evidence) => (Some(evidence.payload.clone()), None, &evidence.observations),
+                    Err(error) => (None, Some(error.error.as_str()), &error.observations),
+                };
+                let outcome = super::knowledge::knowledge_outcome(
+                    &crate::signal_read::signal_key(definition.semantic(), &known.target_id),
+                    catalog,
+                    &known.target_id,
+                    &definition,
+                    payload,
+                    failure,
+                );
+                if let Ok(mut read) = outcome.read_json(false) {
+                    read["observations"] = json!(super::response_observations_json(observations));
+                    read["smart_session"] = json!({
+                        "target":key.0,"responder":key.1,"observed":observed,"assumed":assumed
+                    });
+                    done.read = Some(read);
                 }
             }
         }

@@ -158,6 +158,8 @@ fn plan_json(plan: &Plan) -> Value {
             goal
         }).collect::<Vec<_>>(),
         "session_targets":plan.session_targets.len(),
+        "session_wants":plan.session_wants,
+        "first_pass_done":plan.first_pass_done,
     })
 }
 
