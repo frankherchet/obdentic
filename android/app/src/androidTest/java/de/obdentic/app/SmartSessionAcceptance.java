@@ -184,7 +184,8 @@ final class SmartSessionAcceptance {
         JSONObject view = service.snapshot().optJSONObject("smartSession");
         require(view != null && view.optBoolean("running") && view.optInt("count") == 0, "REQ-040.1 the run holds the session scheduler: " + view);
         require(count(l, "1003") == 0, "REQ-040.5 starting Smart activates nothing: " + l.commands);
-        require(MainActivity.smartSessionText(service.snapshot()).contains("noch keine Sitzung angefordert"), "REQ-040.10 the card says that no session was requested yet: " + MainActivity.smartSessionText(service.snapshot()));
+        String text = MainActivity.smartSessionText(service.snapshot());
+        require(text.contains("0 von der App angenommen") && !text.contains("beobachtet: erweiterte") && !text.contains("App nimmt an: erweitert"), "REQ-040.10 the card shows no session before one is requested and claims no observed state: " + text);
         require(MainActivity.smartSessionsAssumed(service.snapshot()) == 0, "REQ-040.10 no assumed session, no count");
         // keeps running into the next section
     }
@@ -232,7 +233,7 @@ final class SmartSessionAcceptance {
             "REQ-040.7 the return is shown as observed, not assumed: " + ended);
         require(MainActivity.smartSessionsAssumed(service.snapshot()) == 0, "REQ-040.10 no assumed session after the stop");
         int after = l.commands.size(); SystemClock.sleep(2500);
-        require(l.commands.size() == after && after > before, "REQ-040.7 no traffic after the stop (including no tester present): " + l.commands.subList(after, l.commands.size()));
+        require(sessionTrafficSince(l, after).isEmpty() && after > before, "REQ-040.7 no session traffic after the stop (no tester present, no session read): " + sessionTrafficSince(l, after));
         waitFor(() -> stopEvent(read(file), "user"), "the stop event is recorded");
         require(stopEvent(read(file), "user"), "REQ-040.8 the stop is recorded with its reason");
     }
@@ -356,7 +357,7 @@ final class SmartSessionAcceptance {
         String reason = service.snapshot().optJSONObject("smartSession").optString("reason");
         require(reason.equals("error") || reason.equals("user"), "REQ-040.7 the sessions end with a reason: " + reason);
         int after = l.commands.size(); SystemClock.sleep(2500);
-        require(l.commands.size() == after, "REQ-040.7 no traffic after the end: " + l.commands.subList(after, l.commands.size()));
+        require(sessionTrafficSince(l, after).isEmpty(), "REQ-040.7 no session traffic after the end: " + sessionTrafficSince(l, after));
     }
 
     /** REQ-040.7: a disconnect returns the sessions while the link is still open, then sends nothing. */
@@ -365,7 +366,7 @@ final class SmartSessionAcceptance {
         service.startSmart(); waitFor(() -> smart(service).optBoolean("active"), "Smart started");
         waitFor(() -> sessionLine(service) != null && "extended".equals(sessionLine(service).optString("assumed")), "the session is held");
         String name = service.snapshot().optString("autoRecording"); int sent = l.commands.size();
-        service.disconnect(); waitFor(() -> l.closed && service.snapshot().optString("phase").equals("disconnected") && !service.snapshot().optBoolean("busy"), "disconnected");
+        service.disconnect(); waitFor(() -> l.closed && service.snapshot().optString("phase").equals("disconnected") && !service.snapshot().optBoolean("busy") && !smart(service).optBoolean("active"), "disconnected, Smart ended");
         int back = indexAfter(l, sent, "7E0:1001");
         require(back >= 0 && back < l.closedAt && !l.extended, "REQ-040.7 10 01 went out before the link was closed: " + l.commands.subList(sent, l.commands.size()) + " closedAt " + l.closedAt);
         require(l.commands.size() == l.closedAt, "REQ-040.7 nothing was sent after the link closed");
@@ -406,7 +407,7 @@ final class SmartSessionAcceptance {
         int sent = l.commands.size(); SystemClock.sleep(2500);
         require(l.commands.size() == sent && !smart(service).optBoolean("active"), "REQ-040.6 no traffic on the stopped link, not even 10 01: " + l.commands.subList(Math.max(0, sent - 3), sent));
         JSONObject ended = service.snapshot().optJSONObject("smartSession");
-        require(!ended.optBoolean("running") && MainActivity.smartSessionsAssumed(service.snapshot()) == 0, "REQ-040.6 no assumed session after the stop-all: " + ended);
+        require(!ended.optBoolean("running") && MainActivity.smartSessionsAssumed(service.snapshot()) == 0 && "transport_uncertain".equals(ended.optString("reason")), "REQ-040.6 no assumed session after the stop-all, and the reason is shown: " + ended);
         JSONArray shown = ended.optJSONArray("lines");
         for (int i = 0; shown != null && i < shown.length(); i++) require(!"extended".equals(shown.optJSONObject(i).optString("assumed")), "REQ-040.6 every assumption is unconfirmed: " + shown);
         waitFor(() -> new File(dir, name).isFile() && transportEvent(read(new File(dir, name))), "the stop-all is recorded");
@@ -432,7 +433,7 @@ final class SmartSessionAcceptance {
         return false;
     }
     private static boolean transportEvent(List<JSONObject> events) {
-        for (JSONObject e : events) if ("smart.session.step".equals(e.optString("action")) && e.optJSONObject("result") != null && e.optJSONObject("result").optBoolean("transport_uncertain")) return true;
+        for (JSONObject e : events) if ("action".equals(e.optString("type")) && e.optJSONObject("result") != null && e.optJSONObject("result").optBoolean("transport_uncertain")) return true;
         return false;
     }
     private static boolean wire(List<JSONObject> events, String text) {
@@ -440,7 +441,14 @@ final class SmartSessionAcceptance {
         return false;
     }
     private static int count(Link l, String command) { int n = 0; synchronized (l.commands) { for (String c : l.commands) if (c.endsWith(":" + command)) n++; } return n; }
-    private static int countReads(Link l) { int n = 0; synchronized (l.commands) { for (String c : l.commands) if (c.matches("7E0:22(1628|10F3|11F6|178C|12CB|1044|1314|105E|105C|113D|100C|163C|163B|167D|123F|123C|11C4|11C5)")) n++; } return n; }
+    private static int countReads(Link l) { int n = 0; synchronized (l.commands) { for (String c : l.commands) if (isSessionRead(c)) n++; } return n; }
+    private static boolean isSessionRead(String c) { return c.matches("7E0:22(1628|10F3|11F6|178C|12CB|1044|1314|105E|105C|113D|100C|163C|163B|167D|123F|123C|11C4|11C5)"); }
+    /** Session requests (10 03, 10 01, 3E 80, session DID reads) sent since index {@code from}: after Smart ended only the user's own default-session reads may follow. */
+    private static List<String> sessionTrafficSince(Link l, int from) {
+        List<String> found = new ArrayList<>();
+        synchronized (l.commands) { for (int i = from; i < l.commands.size(); i++) { String c = l.commands.get(i); if (c.endsWith(":1003") || c.endsWith(":1001") || c.endsWith(":3E80") || isSessionRead(c)) found.add(c); } }
+        return found;
+    }
     private static long firstTime(Link l, String command) { return nthTime(l, command, 0); }
     private static long nthTime(Link l, String command, int n) { synchronized (l.commands) { int seen = 0; for (int i = 0; i < l.commands.size(); i++) if (l.commands.get(i).equals(command) && seen++ == n) return l.times.get(i); } throw new AssertionError("command " + n + " of " + command + " not sent"); }
     private static int indexAfter(Link l, int from, String suffix) { synchronized (l.commands) { for (int i = from; i < l.commands.size(); i++) if (l.commands.get(i).endsWith(suffix)) return i; } return -1; }
@@ -466,7 +474,8 @@ final class SmartSessionAcceptance {
     private static void waitFor(Condition condition, String name) throws Exception {
         long until = SystemClock.elapsedRealtime() + WAIT;
         while (SystemClock.elapsedRealtime() < until) { if (condition.ready()) return; SystemClock.sleep(100); }
-        throw new AssertionError("Timeout: " + name);
+        JSONObject now = ObdService.current == null ? new JSONObject() : ObdService.current.snapshot();
+        throw new AssertionError("Timeout: " + name + " · smartSession " + now.optJSONObject("smartSession") + " · smart " + now.optJSONObject("smart") + " · phase " + now.optString("phase") + " · message " + now.optString("message"));
     }
     private static void require(boolean condition, String message) { if (!condition) throw new AssertionError(message); }
 }

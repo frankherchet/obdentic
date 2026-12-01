@@ -483,7 +483,7 @@ public final class ObdService extends Service {
         if(action.equals("read")) coverageFact(argument,result,event,serial); // REQ-038.9: the fact follows the raw read it classifies
         Link active = transport; if(mode.equals("live") && active != null && !active.isOpen()) throw new IOException("BLE-Verbindung beendet; bitte neu verbinden");
         if(result.optBoolean("transport_uncertain")) { // REQ-040.6: stop-all; fail() closes the link, the reconnection creates a new core with full initialisation
-            if(action.startsWith("smart.session.")) smartSessionHalted("transport_uncertain",result);
+            if(smartSessionOn) smartSessionHalted("transport_uncertain",result); // whichever request met the uncertainty: no 10 01, every assumption unconfirmed
             throw new IOException("Unzugeordnete Adapterantwort; Verbindung wird neu aufgebaut");
         }
         return result;
@@ -1498,7 +1498,9 @@ public final class ObdService extends Service {
     }
     /** REQ-040.6: the sessions ended on the core's own decision or an error; no traffic follows, every assumption is unconfirmed. */
     private void smartSessionHalted(String reason,JSONObject envelope) {
-        smartSessionOn=false; publishSessions(sessionView(envelope,reason)); AppLog.w("smart","sessions halted: "+reason);
+        smartSessionOn=false; JSONObject view=sessionView(envelope,reason); JSONArray lines=view.optJSONArray("lines");
+        for(int i=0;lines!=null && i<lines.length();i++) { JSONObject line=lines.optJSONObject(i); if(line!=null && !"default".equals(line.optString("assumed"))) { put(line,"assumed","unconfirmed"); put(line,"close_confirmed",false); } } // nothing was sent to return them
+        publishSessions(view); AppLog.w("smart","sessions halted: "+reason);
     }
     /** Worker. REQ-040.7: user stop, disconnect, conflicting work and the end of the run: 10 01 to every target the app assumes in a session, when the link allows it. */
     private void smartSessionStop(String token) {

@@ -950,7 +950,7 @@ impl Planner {
             events,
             goals: statuses,
             session_wants: self.session_wants(ledger),
-            first_pass_done: self.first_pass_done(),
+            first_pass_done: self.first_pass_done(ledger),
             session_targets,
         }
     }
@@ -1001,7 +1001,7 @@ impl Planner {
     }
 
     /// REQ-040.5: no default-session signal is still waiting for its first attempt.
-    fn first_pass_done(&self) -> bool {
+    fn first_pass_done(&self, ledger: &Ledger) -> bool {
         self.catalog
             .values()
             .filter(|entry| entry.source != Source::SessionFlagged)
@@ -1009,7 +1009,10 @@ impl Planner {
                 !matches!(
                     self.availability.get(&entry.signal_key),
                     Some(Availability::Unchecked)
-                )
+                ) || ledger.status(
+                    &self.rules,
+                    &self.entry_key(&entry.signal_key, Goal::Baseline),
+                ) == Status::Covered
             })
     }
 
@@ -1734,31 +1737,42 @@ mod tests {
         let first = p.plan(secs(0), &vehicle);
         assert_eq!(first.session_wants, ["uds.did.f40d"]);
         assert!(!first.first_pass_done);
-        for key in TRIGGER_SIGNALS.iter().copied().chain(["engine.maf"]) {
+        /// 13 readings over 60 s: the baseline of the key is covered in the vehicle ledger.
+        fn cover(vehicle: &mut Ledger, key: &str, session: SessionState) {
+            let mut run = SmartRun::new(goal_rules(), RunId("r".into()), SessionKind::Live);
+            for at in (0..=60).step_by(5) {
+                let fact = Fact {
+                    run: RunId("r".into()),
+                    wall_clock_unix_ms: at * 1000,
+                    offset: secs(at as u64),
+                    versions: versions(),
+                    identity_confirmed: true,
+                    body: FactBody::Reading(Reading {
+                        signal_key: key.into(),
+                        context: GoalContext::baseline(),
+                        ecu_target: Some("ecu-1".into()),
+                        session,
+                        outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
+                        implausible: false,
+                        static_identity: false,
+                        evidence: EvidenceRef("e".into()),
+                    }),
+                };
+                run.apply(Some(vehicle), &fact).unwrap();
+            }
+        }
+        // A default-session signal the vehicle ledger already covers is not planned again: it must not keep the
+        // first pass open for the rest of the run.
+        let mut covered = Ledger::default();
+        cover(&mut covered, "engine.maf", SessionState::Default);
+        for key in TRIGGER_SIGNALS {
             p.record(&ok(key, 1, 1.0));
         }
-        assert!(p.plan(secs(2), &vehicle).first_pass_done);
-        let mut run = SmartRun::new(goal_rules(), RunId("r".into()), SessionKind::Live);
-        for at in (0..=60).step_by(5) {
-            let fact = Fact {
-                run: RunId("r".into()),
-                wall_clock_unix_ms: at * 1000,
-                offset: secs(at as u64),
-                versions: versions(),
-                identity_confirmed: true,
-                body: FactBody::Reading(Reading {
-                    signal_key: "uds.did.f40d".into(),
-                    context: GoalContext::baseline(),
-                    ecu_target: Some("ecu-1".into()),
-                    session: SessionState::Extended,
-                    outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
-                    implausible: false,
-                    static_identity: false,
-                    evidence: EvidenceRef("e".into()),
-                }),
-            };
-            run.apply(Some(&mut vehicle), &fact).unwrap();
-        }
+        assert!(!p.plan(secs(2), &vehicle).first_pass_done);
+        assert!(p.plan(secs(3), &covered).first_pass_done);
+        p.record(&ok("engine.maf", 4, 1.0));
+        assert!(p.plan(secs(5), &vehicle).first_pass_done);
+        cover(&mut vehicle, "uds.did.f40d", SessionState::Extended);
         assert!(
             p.plan(secs(61), &vehicle).session_wants.is_empty(),
             "a covered session signal needs no session"
