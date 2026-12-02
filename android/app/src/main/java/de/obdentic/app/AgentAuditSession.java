@@ -34,8 +34,8 @@ public final class AgentAuditSession {
     private static final String PREFIX = "obdentic-agent-", MIME = "application/x-ndjson";
     public static final String MIME_TYPE = "application/x-ndjson";
     private static final Object LOCK = new Object();
-    interface Sync { void sync(java.io.FileDescriptor fd) throws IOException; }
-    static Sync sync = java.io.FileDescriptor::sync;
+    public interface Sync { void sync(java.io.FileDescriptor fd) throws IOException; }
+    public static Sync sync = java.io.FileDescriptor::sync;
     private static AgentAuditSession active;
     private final Context context;
     private final Uri tree, document;
