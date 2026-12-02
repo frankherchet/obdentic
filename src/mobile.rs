@@ -1411,6 +1411,7 @@ impl<E: Exchange> MobileCore<E> {
                 }
             }
         }
+        let phase1_elapsed_ns = started.elapsed().as_nanos();
         let mut phase2 = Vec::new();
         let mut note = Value::Null;
         if selected.len() < 2 {
@@ -1451,7 +1452,7 @@ impl<E: Exchange> MobileCore<E> {
             }
         }
         throughput::with_evidence(&json!({
-            "phase1_reads":reads,"phase2_requests":phase2,"phase2_note":note,
+            "phase1_reads":reads,"phase1_elapsed_ns":phase1_elapsed_ns,"phase2_requests":phase2,"phase2_note":note,
             "truncated":truncated,"limit_s":limit.as_secs(),"total_elapsed_ms":elapsed_ms(started)
         }))
     }

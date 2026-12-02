@@ -578,6 +578,34 @@ mod tests {
     }
 
     #[test]
+    fn req_022_2_replay_uses_phase1_time_even_when_each_read_rounded_to_zero() {
+        let recording = concat!(
+            "{\"type\":\"session\",\"schema\":\"OBDENTIC-MOBILE\",\"version\":1,\"mode\":\"live\"}\n",
+            "{\"type\":\"action\",\"action\":\"adapter.throughput\",\"result\":{\"ok\":true,\"data\":{",
+            "\"phase1_elapsed_ns\":80000,\"total_elapsed_ms\":150.0,\"phase1_reads\":[",
+            "{\"semantic\":\"engine.rpm\",\"elapsed_ms\":0.0,\"response\":[65,12,31,64]},",
+            "{\"semantic\":\"engine.rpm\",\"elapsed_ms\":0.0,\"response\":[65,12,31,64]}]}}}\n",
+            "{\"type\":\"session_end\",\"reason\":\"completed\"}\n"
+        );
+        let report = inspect(recording.as_bytes()).unwrap();
+        let job = &report["diagnostic_jobs"][0];
+        assert_eq!(job["data"]["phase1"]["overall"]["reads_per_s"], 25_000.0);
+        assert!(job["summary"][0]
+            .as_str()
+            .unwrap()
+            .contains("25000.0 reads/s"));
+
+        let legacy = recording.replace("\"phase1_elapsed_ns\":80000,", "");
+        let report = inspect(legacy.as_bytes()).unwrap();
+        let job = &report["diagnostic_jobs"][0];
+        assert!(job["data"]["phase1"]["overall"]["reads_per_s"].is_null());
+        assert!(job["summary"][0]
+            .as_str()
+            .unwrap()
+            .contains("timing unavailable"));
+    }
+
+    #[test]
     fn rejects_unknown_format_and_keeps_corrupt_tail_partial() {
         assert!(inspect(b"{\"type\":\"session\"}\n".as_slice()).is_err());
         let value = inspect(

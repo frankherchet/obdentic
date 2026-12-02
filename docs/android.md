@@ -603,6 +603,10 @@ missing or malformed PID is reported and never filled in. The job writes its own
 has no cancellation: stop or disconnect closes the link, the pending read fails and the recording stays partial.
 Opening the recording shows the same card, re-derived with `replay.adapter.throughput`; `obdentic-mobile-report`
 prints the same summary. The demo answers 2 and 3 PIDs and rejects 6; real vehicle answers are covered in #178.
+The rate counts successful single reads over the entire single-read phase, excluding multi-PID requests.
+Older recordings without a phase duration still use their stored per-read timings; if those all rounded
+to zero, the rate is shown as not measurable. To run only this simulated Android acceptance, pass
+`-e throughputOnly true` to `AcceptanceRunner`.
 
 ## Build and install
 
