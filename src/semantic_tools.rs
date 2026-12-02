@@ -308,10 +308,8 @@ fn unexpected(key: &str) -> Refusal {
 /// Process-wide source of session epochs, so an id issued by one session can never match another.
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// REQ-041.2/3: the opaque signal ids of one session. An id names the epoch it was issued in and the
-/// position in the listing of that epoch, and the listing keeps the signal each id was issued for. Any
-/// change of the session starts a new epoch, so older ids are refused as expired and are never mapped
-/// onto a different signal.
+/// REQ-041.2/3: ids bind an epoch and a position to one exact listing. A changed listing starts
+/// a new epoch, so no previously issued id can ever name a different signal.
 #[derive(Debug)]
 pub struct SessionIds {
     epoch: u64,
@@ -333,9 +331,13 @@ impl SessionIds {
         *self = Self::default();
     }
 
-    /// Issue one id per signal key of the current listing, in order; a later listing replaces this one.
+    /// Issue ids in listing order; a changed listing expires all previously issued ids.
     pub fn issue(&mut self, keys: impl IntoIterator<Item = String>) -> Vec<String> {
-        self.keys = keys.into_iter().collect();
+        let keys: Vec<String> = keys.into_iter().collect();
+        if self.keys != keys {
+            self.invalidate();
+            self.keys = keys;
+        }
         (0..self.keys.len())
             .map(|index| format!("s{}.{index}", self.epoch))
             .collect()
@@ -710,8 +712,13 @@ mod tests {
             reason(ids.resolve(&format!("s{}.3", ids.epoch), none())),
             Reason::UnknownSignal
         );
-        // A later listing replaces the earlier one under the same epoch.
+        // A changed listing expires old ids rather than reassigning them to another signal.
+        let previous = issued[0].clone();
         let issued = ids.issue(["x".to_owned()]);
+        assert_eq!(
+            reason(ids.resolve(&previous, none())),
+            Reason::ExpiredSignal
+        );
         assert_eq!(ids.resolve(&issued[0], none()), Ok("x"));
         let expired = issued[0].clone();
         ids.invalidate();

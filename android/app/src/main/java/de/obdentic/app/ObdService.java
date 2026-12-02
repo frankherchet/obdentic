@@ -24,6 +24,20 @@ public final class ObdService extends Service {
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final ExecutorService exporter = Executors.newSingleThreadExecutor(); // REQ-018.9: copying files never holds up the adapter thread
     private volatile int generation;
+    private volatile long diagnosisEpoch;
+    private final Object diagnosisLock = new Object();
+    private LiveDiagnosisSource diagnosisOwner;
+    private boolean diagnosisQueued; // guarded by diagnosisLock
+    private volatile long speedObservedAt;
+    private volatile int speedGeneration = -1;
+    private volatile double observedSpeed = Double.NaN;
+    private final java.util.concurrent.atomic.AtomicInteger pendingSmart = new java.util.concurrent.atomic.AtomicInteger();
+    private BufferedWriter diagnosisCapture;
+    private String diagnosisCaptureRef;
+    private long diagnosisCaptureBytes;
+    private boolean diagnosisCapturing, diagnosisCaptureFailed;
+    private volatile LiveDiagnosisSource diagnosisExchange;
+    private JSONObject lastEvidence;
     private volatile Link transport;
     /** The live adapter link: BLE in the app, a fake in acceptance tests (REQ-020). */
     public interface Link extends NativeCore.Exchange { boolean isOpen(); void close(); }
@@ -213,7 +227,7 @@ public final class ObdService extends Service {
                 }
                 if(token != generation) return;
                 linked=true; startAutoRecording(); // REQ-028.1: before the first adapter byte; REQ-028.12: only once the link is up
-                core=NativeCore.create(next); initialize(token);
+                core=NativeCore.create(guardedLink(next)); initialize(token);
                 if(token == generation && phase().equals("ready")) connected(address);
             } catch(Throwable e) { fail(token,e); } finally { if(token==generation) { busy=false; changed(); } }
         });
@@ -415,6 +429,225 @@ public final class ObdService extends Service {
             }
         }
     }
+    private static String wireCommand(String command) {
+        return command.replace(" ","").trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static boolean diagnosticCommand(String command) {
+        return !command.startsWith("AT") && !command.equals("1001");
+    }
+
+    /** Recheck each diagnostic exchange; adapter setup and default-session cleanup remain available. */
+    private NativeCore.Exchange guardedLink(Link link) {
+        return new NativeCore.Exchange() {
+            private LiveDiagnosisSource admit(String command) throws IOException {
+                LiveDiagnosisSource source=diagnosisExchange;
+                if(source==null) return null;
+                String normalized=wireCommand(command);
+                if(!diagnosticCommand(normalized)) return null;
+                String reason=source.blockedExchange;
+                synchronized(recordLock) {
+                    if(diagnosisCapture==null || diagnosisCaptureFailed) reason="capture_unavailable";
+                }
+                if(reason==null) reason=source.gate();
+                if(reason!=null) {
+                    source.blockedExchange=reason;
+                    throw new IOException("Live diagnosis stopped: "+reason);
+                }
+                // A support page queried while restoring the functional link is not a DTC or signal result.
+                return normalized.equals("0100") ? null : source;
+            }
+            public String exchange(String command,long timeout) throws Exception {
+                LiveDiagnosisSource source=admit(command);
+                if(source!=null) source.exchangeStarted=true;
+                String result=link.exchange(command,timeout);
+                if(source!=null) source.exchangeCompleted++;
+                return result;
+            }
+            public String tryExchange(String command,long timeout) throws Exception {
+                LiveDiagnosisSource source=admit(command);
+                try {
+                    String result=link.tryExchange(command,timeout);
+                    if(source!=null && result.startsWith("R")) { source.exchangeStarted=true; source.exchangeCompleted++; }
+                    return result;
+                } catch(Exception e) {
+                    if(source!=null) source.exchangeStarted=true;
+                    throw e;
+                }
+            }
+        };
+    }
+
+    /** A source is pinned at creation; reconnecting requires a new source and new consent. */
+    public RecordingDiagnosis.LiveSource liveDiagnosisSource() {
+        return new LiveDiagnosisSource(generation, transport);
+    }
+
+    private final class LiveDiagnosisSource implements RecordingDiagnosis.LiveSource {
+        private final int token;
+        private final long epoch;
+        private final Link link;
+        private volatile boolean stopped;
+        private volatile String blockedExchange;
+        private volatile boolean exchangeStarted;
+        private int exchangeCompleted;
+        private volatile long handle;
+        private volatile long deadline = Long.MAX_VALUE;
+        private boolean begun;
+
+        LiveDiagnosisSource(int token, Link link) { this.token=token; this.link=link; this.epoch=diagnosisEpoch; }
+
+        public String gate() {
+            if(SystemClock.elapsedRealtime()>=deadline) return "timeout";
+            if(stopped) return "cancelled";
+            if(token!=generation || epoch!=diagnosisEpoch || link==null || link!=transport || !link.isOpen()
+                || !mode.equals("live") || !phase().equals("ready")) return "session_changed";
+            synchronized(diagnosisLock) {
+                if((diagnosisOwner!=null && diagnosisOwner!=this) || busy || smartOn || pendingSmart.get()!=0
+                    || !chain.isEmpty() || scanFor==token) return "busy";
+            }
+            synchronized(stateLock) {
+                long age=SystemClock.elapsedRealtime()-speedObservedAt;
+                if(speedGeneration!=token || age<0 || age>=10_000 || observedSpeed!=0.0) return "stationary_required";
+            }
+            return null;
+        }
+
+        private void check() {
+            if(blockedExchange!=null) throw new AgentAuditSession.ModelFailure(blockedExchange);
+            String reason=gate();
+            if(reason!=null) throw new AgentAuditSession.ModelFailure(reason);
+        }
+
+        private <T> T onWorker(Callable<T> work) throws Exception {
+            Future<T> future;
+            synchronized(diagnosisLock) {
+                check();
+                if(diagnosisQueued) throw new AgentAuditSession.ModelFailure("busy");
+                diagnosisQueued=true;
+                try {
+                    future=worker.submit(() -> {
+                        synchronized(diagnosisLock) { diagnosisQueued=false; }
+                        check(); return work.call();
+                    });
+                } catch(RuntimeException e) { diagnosisQueued=false; throw e; }
+            }
+            for(;;) {
+                try { return future.get(); }
+                catch(InterruptedException e) { stop(); }
+                catch(ExecutionException e) {
+                    Throwable cause=e.getCause();
+                    if(cause instanceof Exception) throw (Exception)cause;
+                    throw new RuntimeException(cause);
+                }
+            }
+        }
+
+        public JSONObject begin(long deadlineMs) throws Exception {
+            deadline=deadlineMs;
+            synchronized(diagnosisLock) {
+                check();
+                if(diagnosisOwner!=null) throw new AgentAuditSession.ModelFailure("busy");
+                diagnosisOwner=this;
+            }
+            return onWorker(() -> {
+                handle=core;
+                JSONObject result=execute("assistant.begin","");
+                if(!result.optBoolean("ok")) throw new AgentAuditSession.ModelFailure("session_changed");
+                begun=true;
+                if(stopped) { NativeCore.cancel(handle); throw new AgentAuditSession.ModelFailure("cancelled"); }
+                check();
+                JSONObject catalog=execute("catalog","").optJSONObject("data");
+                JSONObject metadata=new JSONObject();
+                put(metadata,"knowledge_pin",catalog==null ? "unavailable" : catalog.optString("knowledge_revision","unavailable"));
+                return metadata;
+            });
+        }
+
+        public AgentAuditSession.ToolResult tool(String name,String args) throws Exception {
+            return onWorker(() -> {
+                if(!begun) throw new AgentAuditSession.ModelFailure("session_changed");
+                JSONObject request=new JSONObject(); put(request,"tool",name);
+                try { put(request,"arguments",new JSONObject(args)); }
+                catch(JSONException invalid) { put(request,"arguments",args); }
+                boolean traffic="signal_read".equals(name) || "dtc_scan".equals(name);
+                if(traffic) prepareDiagnosisCapture();
+                check();
+                JSONObject envelope;
+                try {
+                    synchronized(recordLock) { diagnosisCapturing=traffic && diagnosisCapture!=null; diagnosisCaptureFailed=false; lastEvidence=null; }
+                    exchangeStarted=false;
+                    exchangeCompleted=0;
+                    diagnosisExchange=this;
+                    envelope=execute("assistant.tool",request.toString());
+                } finally { diagnosisExchange=null; synchronized(recordLock) { diagnosisCapturing=false; } }
+                if(blockedExchange!=null && !exchangeStarted) throw new AgentAuditSession.ModelFailure(blockedExchange);
+                if(traffic && stopped && !exchangeStarted) throw new AgentAuditSession.ModelFailure("cancelled");
+                if(!envelope.optBoolean("ok")) throw new AgentAuditSession.ModelFailure("session_changed");
+                JSONObject result=envelope.getJSONObject("data");
+                JSONObject evidence=traffic ? lastEvidence : null;
+                if(traffic && (diagnosisCaptureFailed || evidence==null)) throw new AgentAuditSession.ModelFailure("capture_unavailable");
+                String interrupted=blockedExchange;
+                if(envelope.optBoolean("transport_uncertain") && token==generation) {
+                    fail(token,new IOException("Unzugeordnete Adapterantwort; Verbindung wird neu aufgebaut"));
+                    interrupted="session_changed";
+                } else if(token!=generation || link!=transport || !link.isOpen()) interrupted="session_changed";
+                if(interrupted==null && SystemClock.elapsedRealtime()>=deadline) interrupted="timeout";
+                if(interrupted==null && stopped) interrupted="cancelled";
+                JSONObject pending=result.optJSONObject("pending");
+                if(interrupted==null && pending!=null && pending.has("skipped")) interrupted=pending.optString("skipped");
+                if(traffic && exchangeStarted && interrupted!=null) {
+                    boolean completed=exchangeCompleted>=("dtc_scan".equals(name) ? 2 : 1);
+                    JSONObject detail=new JSONObject(); put(detail,"status",interrupted); put(detail,"exchange",completed ? "completed" : "partial");
+                    put(detail,"completed_exchanges",exchangeCompleted); put(result,"interrupted",detail);
+                }
+                return new AgentAuditSession.ToolResult(result,null,evidence);
+            });
+        }
+
+        public void stop() {
+            stopped=true;
+            long active=handle;
+            if(active!=0) NativeCore.cancel(active);
+        }
+
+        public void close() {
+            stop();
+            if(worker.isShutdown()) return;
+            synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
+            worker.execute(() -> {
+                synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
+                synchronized(recordLock) {
+                    if(diagnosisCapture!=null) {
+                        try { diagnosisCapture.close(); } catch(IOException ignored) { }
+                        diagnosisCapture=null; diagnosisCaptureRef=null;
+                    }
+                }
+                synchronized(diagnosisLock) { if(diagnosisOwner==this) diagnosisOwner=null; }
+            });
+        }
+    }
+
+    /** A diagnosis-only stream never changes the user's active recording or export settings. */
+    private void prepareDiagnosisCapture() {
+        synchronized(recordLock) {
+            if(diagnosisCapture!=null) return;
+            try {
+                File directory=new File(getFilesDir(),"diagnosis-captures");
+                if(!directory.isDirectory() && !directory.mkdirs()) throw new IOException("capture directory");
+                File file=File.createTempFile("live-", ".jsonl", directory);
+                diagnosisCapture=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file),StandardCharsets.UTF_8));
+                diagnosisCaptureRef=file.getName(); diagnosisCaptureBytes=0;
+                JSONObject header=new JSONObject(); put(header,"type","session"); put(header,"schema","OBDENTIC-MOBILE"); put(header,"version",1); put(header,"mode","live"); put(header,"profile","live-diagnosis");
+                String line=header.toString()+"\n"; diagnosisCapture.write(line); diagnosisCapture.flush();
+                diagnosisCaptureBytes=line.getBytes(StandardCharsets.UTF_8).length;
+            } catch(IOException e) {
+                if(diagnosisCapture!=null) try { diagnosisCapture.close(); } catch(IOException ignored) { }
+                diagnosisCapture=null;
+                throw new AgentAuditSession.ModelFailure("capture_unavailable");
+            }
+        }
+    }
     private void releaseWakeLock() { if(wakeLock != null && wakeLock.isHeld()) wakeLock.release(); }
     private void destroyCore() { if(core!=0) { NativeCore.destroy(core); core=0; } set("uds",new JSONObject()); }
     public void disconnect() {
@@ -462,12 +695,15 @@ public final class ObdService extends Service {
         catch(Exception e) { AppLog.e("job",action+" failed after "+(SystemClock.elapsedRealtime()-start)+" ms",e); throw e; }
     }
     private JSONObject executeNow(String action,String argument) throws Exception {
+        if(action.equals("initialize") || action.equals("inventory") || action.equals("ecu.discover")
+            || action.equals("uds.enable") || action.equals("uds.disable") || action.equals("knowledge.availability")) diagnosisEpoch++;
         JSONObject result=new JSONObject(NativeCore.execute(core,action,argument));
         JSONObject uds=result.optJSONObject("uds");
         if(uds!=null) {
             boolean wasActive; synchronized(stateLock) { JSONObject old=state.optJSONObject("uds"); wasActive=old!=null && old.optBoolean("active"); }
             set("uds",uds);
             if(wasActive!=uds.optBoolean("active")) {
+                diagnosisEpoch++;
                 applyCatalog(new JSONObject(NativeCore.execute(core,"catalog","")));
                 JSONArray selected; synchronized(stateLock) { selected=state.optJSONArray("selected"); }
                 selectSignals(selected);
@@ -482,6 +718,8 @@ public final class ObdService extends Service {
         int serial=idle ? -1 : record(event); // captured under the same lock as the raw write
         lastRecorded=idle ? null : event; lastSerial=serial;
         if(action.equals("read")) coverageFact(argument,result,event,serial); // REQ-038.9: the fact follows the raw read it classifies
+        // The diagnosis must audit the returned envelope and capture before reporting a link loss.
+        if(diagnosisExchange!=null && action.equals("assistant.tool")) return result;
         Link active = transport; if(mode.equals("live") && active != null && !active.isOpen()) throw new IOException("BLE-Verbindung beendet; bitte neu verbinden");
         if(result.optBoolean("transport_uncertain")) { // REQ-040.6: stop-all; fail() closes the link, the reconnection creates a new core with full initialisation
             if(smartSessionOn) smartSessionHalted("transport_uncertain",result); // whichever request met the uncertainty: no 10 01, every assumption unconfirmed
@@ -628,7 +866,7 @@ public final class ObdService extends Service {
             if(action.equals("inventory")) { set("vehicle",result.opt("data")); if(result.optJSONObject("data") != null) applySupport(result.optJSONObject("data")); }
             if(action.equals("dtc.scan")) set("diagnostics",result.opt("data"));
             if(uds) applyCatalog(execute("catalog",""));
-            if(!argument.isEmpty()) updateValue(argument,result);
+            if(!argument.isEmpty()) updateValue(argument,result,token);
             String notice=action.equals("inventory") ? vehicleNotice(observeVehicle(result.optJSONObject("data")),result.optJSONObject("data")) : "";
             if(action.equals("inventory") && mode.equals("live")) coverageStoredRefresh(); // the inventory may have switched the selected vehicle (REQ-038.10)
             message(result.optBoolean("ok") ? "Auftrag abgeschlossen: " + action + notice : result.optString("error"));
@@ -665,6 +903,9 @@ public final class ObdService extends Service {
         if(busy || !phase().equals("ready") || core==0) return;
         Link active=transport; if(mode.equals("live") && active!=null && !active.isOpen()) { fail(generation,new IOException("BLE-Verbindung beendet")); return; }
         int token=generation;
+        synchronized(diagnosisLock) {
+            if(diagnosisQueued) return;
+        }
         try {
             smartTick(); // REQ-036: evaluates the triggers before the next read; default session only
             // REQ-027.2/.6: the session's tester present is due every poll, before and independent of any read; the core sends it at most every 2 s
@@ -690,7 +931,7 @@ public final class ObdService extends Service {
                 if(probe) { gapProbes++; publishGap(); }
                 long started=SystemClock.elapsedRealtime();
                 JSONObject result=execute("read",semantic); long ended=SystemClock.elapsedRealtime();
-                if(token==generation) { updateValue(semantic,result); if(live) gapObserve(semantic,result,started,ended,eligible); }
+                if(token==generation) { updateValue(semantic,result,token); if(live) gapObserve(semantic,result,started,ended,eligible); }
                 synchronized(due) { due.put(semantic,SystemClock.elapsedRealtime()+PollSchedule.period(intervals.get(semantic))); }
                 wait=live && gap.active() ? gap.probeWait(SystemClock.elapsedRealtime()) : 0; // normal polling resumes right behind the first finite value
             }
@@ -699,7 +940,7 @@ public final class ObdService extends Service {
         } catch(Throwable e) { fail(token,e); }
         finally { if(token==generation) changed(); }
     }
-    private void updateValue(String semantic,JSONObject result) {
+    private void updateValue(String semantic,JSONObject result,int token) {
         JSONObject row=new JSONObject(); put(row,"semantic",semantic); put(row,"updatedAt",System.currentTimeMillis());
         Object data=result.opt("data"); if(data instanceof JSONObject) { JSONObject object=(JSONObject)data;
             Iterator<String> keys=object.keys(); while(keys.hasNext()) { String key=keys.next(); put(row,key,object.opt(key)); }
@@ -709,6 +950,10 @@ public final class ObdService extends Service {
         if(row.optString("status").equals("unavailable") && !row.has("error")) put(row,"error","Messwert nicht verfügbar");
         if(!result.optBoolean("ok")) put(row,"error",result.optString("error"));
         synchronized(stateLock) {
+            if("vehicle.speed".equals(semantic)) {
+                observedSpeed=!row.has("error") ? row.optDouble("value",Double.NaN) : Double.NaN;
+                speedObservedAt=SystemClock.elapsedRealtime(); speedGeneration=token;
+            }
             JSONArray catalog=state.optJSONArray("signals"); for(int i=0;i<catalog.length();i++) { JSONObject s=catalog.optJSONObject(i);
                 if(semantic.equals(s.optString("semantic"))) { put(row,"title",s.optString("title",semantic)); if(!row.has("unit")) put(row,"unit",s.optString("unit")); if(s.has("meaning")) put(row,"meaning",s.optString("meaning")); } }
             put(row,"semantic",semantic); // the result carries the plain semantic; the row is keyed by the signal id
@@ -822,10 +1067,37 @@ public final class ObdService extends Service {
         if(result.unavailable) exportUnavailable(); else message(result.message());
     }
     private void exportUnavailable() { if(exportTarget==null) RecordingExporter.setFolder(this,""); message(RecordingExporter.UNAVAILABLE); }
+    private static String evidenceHash(String line) {
+        try {
+            byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(line.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex=new StringBuilder(64);
+            for(byte b:digest) hex.append(String.format(Locale.ROOT,"%02x",b & 0xff));
+            return hex.toString();
+        } catch(java.security.NoSuchAlgorithmException e) { throw new AssertionError(e); }
+    }
+
     private int record(JSONObject event) {
-        put(event,"at",System.currentTimeMillis()); synchronized(recordLock) { if(writer==null) return -1; int serial=fileSerial; put(event,"offset_us",Math.max(0,(SystemClock.elapsedRealtimeNanos()-recordingOriginNanos)/1000));
-            try { String line=event.toString(); writer.write(line); writer.newLine(); writer.flush(); recordingBytes+=line.length()+1; if(event.optString("action").startsWith("coverage.")) coverageRecords++; rotateIfDue(); return serial; }
-            catch(IOException e) { AppLog.e("rec","write failed",e); try { writer.close(); } catch(IOException ignored) {} writer=null; recordingProfile=""; synchronized(due) { due.clear(); intervals.clear(); } String failed; synchronized(stateLock) { failed=activeRecording(); } set("recording",""); set("autoRecording",""); message("Aufnahmefehler: "+e.getMessage());
+        put(event,"at",System.currentTimeMillis()); synchronized(recordLock) {
+            JSONObject privateRef=null;
+            if(diagnosisCapturing && diagnosisCapture!=null) {
+                try {
+                    long offset=diagnosisCaptureBytes; String line=event.toString();
+                    diagnosisCapture.write(line); diagnosisCapture.newLine(); diagnosisCapture.flush(); diagnosisCaptureBytes+=line.getBytes(StandardCharsets.UTF_8).length+1;
+                    if("assistant.tool".equals(event.optString("action"))) { privateRef=new JSONObject(); put(privateRef,"recording_ref",diagnosisCaptureRef); put(privateRef,"offset",offset); put(privateRef,"event_sha256",evidenceHash(line)); }
+                } catch(IOException e) { diagnosisCaptureFailed=true; }
+            }
+            if(writer==null) { if("assistant.tool".equals(event.optString("action"))) lastEvidence=privateRef; return -1; }
+            int serial=fileSerial; put(event,"offset_us",Math.max(0,(SystemClock.elapsedRealtimeNanos()-recordingOriginNanos)/1000));
+            boolean evidence="assistant.tool".equals(event.optString("action")) && diagnosisExchange!=null;
+            String name=null; long offset=0;
+            if(evidence) {
+                synchronized(stateLock) { name=activeRecording(); }
+                offset=new File(new File(getFilesDir(),"recordings"),name).length();
+            }
+            try { String line=event.toString(); writer.write(line); writer.newLine(); writer.flush(); recordingBytes+=line.length()+1; if(event.optString("action").startsWith("coverage.")) coverageRecords++; rotateIfDue();
+                if(evidence) { lastEvidence=new JSONObject(); put(lastEvidence,"recording_ref",name); put(lastEvidence,"offset",offset); put(lastEvidence,"event_sha256",evidenceHash(line)); }
+                return serial; }
+            catch(IOException e) { if(evidence) lastEvidence=privateRef; AppLog.e("rec","write failed",e); try { writer.close(); } catch(IOException ignored) {} writer=null; recordingProfile=""; synchronized(due) { due.clear(); intervals.clear(); } String failed; synchronized(stateLock) { failed=activeRecording(); } set("recording",""); set("autoRecording",""); message("Aufnahmefehler: "+e.getMessage());
                 // REQ-018.4: a recording ended by a write error is auto-exported too (after the lock is released).
                 if(!failed.isEmpty() && RecordingExporter.auto(this) && (exportTarget!=null || !RecordingExporter.folder(this).isEmpty()) ) exportLater(failed); return -1; }
         }
@@ -866,6 +1138,13 @@ public final class ObdService extends Service {
     private void wire(String direction,String text) {
         wireEvents.incrementAndGet();
         JSONObject event=new JSONObject(); put(event,"type","wire"); put(event,"direction",direction); put(event,"text",text); put(event,"at",System.currentTimeMillis()); record(event);
+        LiveDiagnosisSource source=diagnosisExchange;
+        if(source!=null && direction.equals("TX") && diagnosticCommand(wireCommand(text))) synchronized(recordLock) {
+            if(diagnosisCaptureFailed) {
+                source.blockedExchange="capture_unavailable";
+                throw new IllegalStateException("Live diagnosis capture failed");
+            }
+        }
     }
     private final java.util.concurrent.atomic.AtomicLong wireEvents=new java.util.concurrent.atomic.AtomicLong();
     /** Monotonic count of live/demo wire events of this process; reading a recording never counts. For the no-traffic acceptance. */
@@ -939,7 +1218,7 @@ public final class ObdService extends Service {
                     if(event.optString("type").equals("action")) { String action=event.optString("action"); if(action.equals("smart.set")) { set("replayLegacySmart",true); continue; } JSONObject result=event.optJSONObject("result"); if(result==null) continue;
                         if(action.equals("read")) { JSONObject recorded=result.optJSONObject("data");
                             JSONObject decoded=recorded==null?result:new JSONObject(NativeCore.execute(core,"replay.read",recorded.toString()));
-                            updateValue(event.optString("argument"),decoded); result=decoded;
+                            updateValue(event.optString("argument"),decoded,token); result=decoded;
                         }
                         else if(action.equals("catalog")) { applyCatalog(result); continue; } // REQ-028.10: automatic files start before the handshake
                         else if(action.startsWith("smart.session.")) { replaySmartSession(action,event); continue; } // REQ-040.8: shown and re-decoded from the file, never sent
@@ -1235,7 +1514,7 @@ public final class ObdService extends Service {
         if(state.optBoolean("busy")) return "Ein Auftrag läuft";
         return null;
     }
-    public void startSmart() { if(!worker.isShutdown()) worker.execute(this::startSmartNow); }
+    public void startSmart() { if(!worker.isShutdown()) { pendingSmart.incrementAndGet(); worker.execute(() -> { try { startSmartNow(); } finally { pendingSmart.decrementAndGet(); } }); } }
     public void stopSmart() { if(!worker.isShutdown()) worker.execute(() -> { if(!smartRunning) message("Smart-Analyse läuft nicht"); else smartEnd("vom Nutzer gestoppt","user",true); }); }
 
     private void startSmartNow() {

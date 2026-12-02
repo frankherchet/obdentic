@@ -482,6 +482,9 @@ impl<E: Exchange> MobileCore<E> {
         proceed: impl Fn() -> Option<semantic_tools::Stop>,
     ) -> Result<Value, String> {
         self.disable_uds()?;
+        if let Some(stop) = proceed() {
+            return Err(stop.code().to_owned());
+        }
         let session = self.session.as_mut().ok_or("session unavailable")?;
         let responses = self.runtime.block_on(session.read_stored_dtcs())?;
         // Pending codes (Mode 07) never fail the scan; the failure is part of the result.

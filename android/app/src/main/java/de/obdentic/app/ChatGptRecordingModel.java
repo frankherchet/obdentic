@@ -55,7 +55,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
     }
     private static AgentAuditSession.ModelFailure failure(String outcome) { return new AgentAuditSession.ModelFailure(outcome); }
 
-    @Override public void stream(String exactJson, long deadlineMs, Runnable dispatched, Consumer<JSONObject> event) {
+    @Override public void stream(String exactJson, long deadlineMs, Runnable beforeSend, Runnable dispatched, Consumer<JSONObject> event) {
         check(deadlineMs);
         if (!eligible()) throw failure("account_unavailable");
         // This may refresh the account token; never acquire it during eligibility or preview.
@@ -82,9 +82,11 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
             connection = active;
             check(deadlineMs);
             timer.schedule(request::disconnect, remaining, TimeUnit.MILLISECONDS);
+            beforeSend.run();
             OutputStream output = active.getOutputStream();
             try (OutputStream out = output) {
                 check(deadlineMs);
+                beforeSend.run();
                 out.write(body);
                 out.flush();
                 dispatched.run();
