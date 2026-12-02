@@ -151,6 +151,17 @@ vehicle-record handling; no earlier job is repeated. A recording interrupted by 
 saved as a partial recording (`session_end` reason `error`); after the reconnection a new recording
 with the same profile starts.
 
+The automatic work after a live connection or a manual inventory (REQ-057) is decided by
+`ConnectionPlan`, a class without Android or JSON types that takes events (inventory finished, job
+finished, job rejected) with the token of the connection and returns one command from a closed set:
+ECU identification, the availability check, the fault-code scan or the resume of the interrupted named
+recording. `ObdService` only executes the command. The order is ECU identification, then the availability
+check for a new vehicle only, then one scan if switched on, then one resume. A failed or rejected job
+drops the rest of the survey; the scan and the resume still follow once. A failed inventory starts no
+job but still resumes the named recording in a live session. Demo and replay start nothing. An event of a
+connection that has ended or been replaced changes nothing, and of two simultaneous job requests exactly
+one starts. `ConnectionPlanTest` covers this on the JVM.
+
 ## Pending feedback
 
 Buttons whose action finishes asynchronously (recording start/stop, search, connect,
@@ -633,7 +644,9 @@ for both.
 
 Gradle builds and packages the Rust JNI library automatically. `ANDROID_NDK_HOME`
 can select a different compatible NDK installation. The build adds no Java/Kotlin
-runtime dependencies beyond Android itself. APKs, JNI binaries, local SDK paths
+runtime dependencies beyond Android itself; JUnit 4 is the only test-only dependency
+(`./android/gradlew -p android :app:testDebugUnitTest` runs the JVM tests, which need no
+phone). APKs, JNI binaries, local SDK paths
 and Gradle caches remain untracked. The native crate has its own lockfile.
 
 Start OBDentic and choose **Demo starten** on Live for desk testing, or **Adapter verbinden** →

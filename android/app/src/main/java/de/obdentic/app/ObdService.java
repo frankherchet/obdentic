@@ -67,8 +67,7 @@ public final class ObdService extends Service {
     public static volatile boolean autoSurvey = true;
     /** Test seam like autoSurvey: the automatic fault-code scan (REQ-034); the user setting is separate. */
     public static volatile boolean autoScan = true;
-    private volatile int scanFor=-1; // REQ-034.1: connection generation whose automatic scan waits behind its automatic jobs; -1 = none
-    private final java.util.Deque<String> chain = new java.util.concurrent.ConcurrentLinkedDeque<>();
+    private final ConnectionPlan plan=new ConnectionPlan(); // REQ-057: the automatic work after a connection or a manual inventory; this service only executes its commands
     private volatile boolean udsJob;
     private long core;
     private BluetoothLeScanner scanner;
@@ -213,7 +212,7 @@ public final class ObdService extends Service {
     /** Starts the live connection (guards already checked); false when the foreground service could not start. */
     private boolean connectNow(String address) {
         AppLog.i("conn","attempt "+(connector!=null?"simulated ":"ble ")+address);
-        stopScan(); resetSessionData(); sessionAddress=""; int token=++generation; busy=true; mode="live"; set("mode",mode); set("phase","connecting");
+        stopScan(); resetSessionData(); sessionAddress=""; int token=++generation; plan.open(token,true); busy=true; mode="live"; set("mode",mode); set("phase","connecting");
         if(!foreground()) { busy=false; set("phase","error"); return false; }
         worker.execute(() -> {
             try {
@@ -305,7 +304,7 @@ public final class ObdService extends Service {
     /** Test seam: a working link answering like the demo, but in live mode. */
     public Link simulatedLink() { return new Demo("live"); }
     public void setDemo() {
-        disconnect(); resetSessionData(); int token=++generation; busy=true; mode="demo"; set("mode",mode); set("phase","connecting");
+        disconnect(); resetSessionData(); int token=++generation; plan.open(token,false); busy=true; mode="demo"; set("mode",mode); set("phase","connecting");
         if(permitted()) foreground();
         worker.execute(() -> { try { destroyCore(); core=NativeCore.create(new Demo("demo")); initialize(token); }
             catch(Throwable e) { fail(token,e); } finally { if(token==generation) { busy=false; changed(); } } });
@@ -335,10 +334,8 @@ public final class ObdService extends Service {
         if(token!=generation) return;
         String outcome=observeVehicle(inventory.optJSONObject("data")), notice=vehicleNotice(outcome,inventory.optJSONObject("data"));
         boolean knowledge=inventory.optJSONObject("data")!=null && !inventory.optJSONObject("data").isNull("knowledge_manufacturer");
-        // REQ-030.7: ECU identification on every connection (Knowledge signals live in the session); REQ-030.4: availability for a new vehicle only
-        scanFor=inventory.optBoolean("ok") && autoScanWanted() ? token : -1; // REQ-034.1: only after a successful inventory, only for this connection
-        if(knowledge && autoSurvey && mode.equals("live")) { chain.clear(); if(outcome.equals("created")) chain.add(AVAILABILITY); worker.execute(() -> runJob("ecu.discover")); }
-        else if(!startPendingScan(token)) resumePending(token);
+        // REQ-030.7: ECU identification on every connection (Knowledge signals live in the session); REQ-030.4: availability for a new vehicle only; REQ-034.1: scan after a successful inventory
+        dispatch(token,plan.connected(token,inventory.optBoolean("ok"),knowledge,outcome.equals("created"),autoSurvey,autoScanWanted(),pendingProfile));
         readOdometer(inventory.optJSONObject("data"),outcome);
         if(inventory.optJSONObject("data")!=null) set("vehicle",inventory.optJSONObject("data"));
         set("phase","ready");
@@ -504,7 +501,7 @@ public final class ObdService extends Service {
                 || !mode.equals("live") || !phase().equals("ready")) return "session_changed";
             synchronized(diagnosisLock) {
                 if((diagnosisOwner!=null && diagnosisOwner!=this) || busy || smartOn || pendingSmart.get()!=0
-                    || !chain.isEmpty() || scanFor==token) return "busy";
+                    || plan.pending(token)) return "busy";
             }
             synchronized(stateLock) {
                 long age=SystemClock.elapsedRealtime()-speedObservedAt;
@@ -653,7 +650,7 @@ public final class ObdService extends Service {
     public void disconnect() {
         AppLog.i("conn","disconnect requested (mode "+mode+")");
         policy.stop(); main.removeCallbacks(retryTick); pendingProfile=""; sessionAddress=""; // REQ-020.4
-        ++generation; stopScan(); Link active=transport; transport=null;
+        ++generation; plan.close(); stopScan(); Link active=transport; transport=null;
         boolean leave, manual, smartSessions=smartSessionOn;
         synchronized(stateLock) { JSONObject uds=state.optJSONObject("uds"); manual=!knowledgeJob && (udsJob || (uds!=null && uds.optBoolean("active"))); leave=manual || (!knowledgeJob && smartSessions); }
         if(!leave && active!=null) active.close();
@@ -666,6 +663,7 @@ public final class ObdService extends Service {
     }
     private void fail(int token,Throwable error) {
         if(token!=generation) return;
+        plan.close(); // REQ-057.5: nothing the plan still held for the lost connection runs later
         String text=error.getMessage()==null ? error.toString():error.getMessage();
         boolean live=mode.equals("live"), established=!sessionAddress.isEmpty(); sessionAddress="";
         AppLog.e("conn",(established?"session lost: ":"attempt failed: ")+text,error);
@@ -818,15 +816,18 @@ public final class ObdService extends Service {
             }
         } set("selected",checked);
     }
-    public void runJob(String action) {
-        if(busy || !phase().equals("ready")) { message("Keine freie Verbindung für diesen Auftrag"); return; }
+    public void runJob(String action) { startJob(action); }
+    /** False when the job did not start (busy, blocked, unknown); the plan treats that like a failed job (REQ-057.4). */
+    private boolean startJob(String action) {
+        if(busy || !phase().equals("ready")) { message("Keine freie Verbindung für diesen Auftrag"); return false; }
         boolean knowledge=action.equals("ecu.discover") || action.equals("knowledge.learn") || action.equals(AVAILABILITY);
         boolean uds=action.equals("uds.enable") || action.equals("uds.disable");
-        if(!action.equals("inventory") && !action.equals("dtc.scan") && !action.equals(THROUGHPUT) && !knowledge && !uds && !action.startsWith("read:")) { message("Unbekannter Diagnoseauftrag"); return; }
-        if(action.equals(THROUGHPUT) || knowledge) { String blocked=throughputBlocker(); if(blocked!=null) { message(blocked); return; } }
-        if(uds && (!mode.equals("live") || (action.equals("uds.enable") && !snapshot().optString("recording").isEmpty()))) { message("UDS nur mit echtem Adapter; vor dem Einschalten Aufnahme stoppen"); return; }
+        if(!action.equals("inventory") && !action.equals("dtc.scan") && !action.equals(THROUGHPUT) && !knowledge && !uds && !action.startsWith("read:")) { message("Unbekannter Diagnoseauftrag"); return false; }
+        if(action.equals(THROUGHPUT) || knowledge) { String blocked=throughputBlocker(); if(blocked!=null) { message(blocked); return false; } }
+        if(uds && (!mode.equals("live") || (action.equals("uds.enable") && !snapshot().optString("recording").isEmpty()))) { message("UDS nur mit echtem Adapter; vor dem Einschalten Aufnahme stoppen"); return false; }
         final String diagnosticVin;
         synchronized(stateLock) { JSONObject vehicle=state.optJSONObject("vehicle"); diagnosticVin=vehicle==null?"":vehicle.optString("vin"); }
+        if(!plan.tryStart()) { message("Keine freie Verbindung für diesen Auftrag"); return false; } // REQ-057.6: of two simultaneous requests exactly one starts
         busy=true; udsJob=uds; gap.interrupt(); changed(); int token=generation; // REQ-037.1: a job pause restarts the failed-read timer
         final boolean[] succeeded={false};
         worker.execute(() -> { try {
@@ -871,17 +872,24 @@ public final class ObdService extends Service {
             if(action.equals("inventory") && mode.equals("live")) coverageStoredRefresh(); // the inventory may have switched the selected vehicle (REQ-038.10)
             message(result.optBoolean("ok") ? "Auftrag abgeschlossen: " + action + notice : result.optString("error"));
             succeeded[0]=result.optBoolean("ok");
-            if(succeeded[0] && action.equals("inventory") && autoSurvey && mode.equals("live")) { chain.clear(); chain.add("ecu.discover"); chain.add(AVAILABILITY); scanFor=autoScanWanted() ? token : -1; } // REQ-030.4, REQ-034.1
         } catch(Throwable e) { fail(token,e); } finally { knowledgeJob=false; udsJob=false; if(token==generation) { busy=false; changed(); }
-            String next=succeeded[0] && token==generation ? chain.poll() : null;
-            if(next==null) { chain.clear(); if(!startPendingScan(token)) resumePending(token); } // REQ-034.1: a failed survey job does not skip the scan; a failed scan is only its own result
-            else if(!worker.isShutdown()) worker.execute(() -> runJob(next)); } });
+            boolean scan=autoScanWanted(), ok=succeeded[0]; // REQ-034.1/REQ-057.4: a failed survey job does not skip the scan; a failed scan is only its own result
+            dispatch(token,action.equals("inventory") ? plan.manualInventoryFinished(token,ok,autoSurvey,scan) : plan.jobFinished(token,ok,scan)); } });
+        return true;
     }
     private boolean autoScanWanted() { return autoScan && mode.equals("live") && autoDtcEnabled(this); }
-    /** REQ-034.1: runs the scan waiting for this connection only, and only while the live conditions still hold (never in demo/replay or a later connection). */
-    private boolean startPendingScan(int token) { if(scanFor!=token || token!=generation) return false; scanFor=-1; if(!autoScanWanted() || worker.isShutdown()) return false; worker.execute(() -> runJob("dtc.scan")); return true; }
-    /** REQ-020.8: the interrupted named recording continues only after the automatic jobs of the reconnection, which would otherwise end it (Knowledge jobs write their own file) or keep the service busy. */
-    private void resumePending(int token) { if(token!=generation || !mode.equals("live") || pendingProfile.isEmpty()) return; String resume=pendingProfile; pendingProfile=""; startRecording(resume); }
+    /** Executes the plan's next command: a job from the closed set, or REQ-020.8, the resume of the interrupted named recording after the automatic jobs of the reconnection. */
+    private void dispatch(int token,ConnectionPlan.Command command) {
+        String action;
+        switch(command.kind) {
+            case ECU_DISCOVER: action="ecu.discover"; break;
+            case AVAILABILITY: action=AVAILABILITY; break;
+            case DTC_SCAN: action="dtc.scan"; break;
+            case RESUME_RECORDING: pendingProfile=""; if(!worker.isShutdown()) startRecording(command.profile); return;
+            default: return;
+        }
+        if(!worker.isShutdown()) worker.execute(() -> { if(!startJob(action)) dispatch(token,plan.jobRejected(token,autoScanWanted())); });
+    }
     /** REQ-022: action name and recording profile of the adapter throughput job (not a polling profile). */
     public static final String THROUGHPUT="adapter.throughput", THROUGHPUT_PROFILE="adapter-throughput", AVAILABILITY="knowledge.availability";
     /** REQ-022.1: the German reason why the throughput job cannot start now, or null. Live and ready only. */
@@ -1196,7 +1204,7 @@ public final class ObdService extends Service {
     }
     public void openRecording(String filename) {
         if(filename==null || !filename.matches("[A-Za-z0-9_.-]+\\.jsonl")) { message("Ungültiger Aufnahmepfad"); return; }
-        disconnect(); replayFilename=filename; set("replayFile",filename); int token=++generation; busy=true; mode="replay"; set("mode",mode); set("phase","replay");
+        disconnect(); replayFilename=filename; set("replayFile",filename); int token=++generation; plan.open(token,false); busy=true; mode="replay"; set("mode",mode); set("phase","replay");
         worker.execute(() -> { boolean headerAccepted=false, coverageDone=false; JSONArray coverage=new JSONArray(); String coverageEnded=null; try { // REQ-038.9: the raw coverage records of the opened file, handed to the core as one part
             if(token!=generation)return;
             synchronized(stateLock) { values.clear(); } resetSessionData(); replayFilename=filename; set("replayFile",filename);

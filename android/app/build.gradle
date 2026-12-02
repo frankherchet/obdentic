@@ -65,3 +65,7 @@ tasks.register('requireReleaseSigning') {
 }
 tasks.configureEach { if (it.name == 'preReleaseBuild') dependsOn 'requireReleaseSigning' }
 tasks.named('buildRust').configure { mustRunAfter 'requireReleaseSigning' }
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}
