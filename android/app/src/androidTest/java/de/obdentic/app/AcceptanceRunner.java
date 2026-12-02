@@ -27,7 +27,13 @@ public final class AcceptanceRunner extends Instrumentation {
     private final StringBuilder report = new StringBuilder();
     private boolean screenOff;
     /** Default runs never lock the phone; pass `-e screenOff true` to also exercise a real screen-off period. */
-    @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); screenOff = arguments != null && "true".equals(arguments.getString("screenOff")); start(); }
+    private boolean throughputOnly;
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        screenOff = arguments != null && "true".equals(arguments.getString("screenOff"));
+        throughputOnly = arguments != null && "true".equals(arguments.getString("throughputOnly"));
+        start();
+    }
     @Override public void onStart() {
         ObdService.autoScan=false; // REQ-034: only AutoDtcAcceptance switches the automatic fault-code scan on
         ObdService.autoSurvey=false; // REQ-030.4: only AvailabilityAcceptance switches the automatic survey on
@@ -50,6 +56,13 @@ public final class AcceptanceRunner extends Instrumentation {
             service = ObdService.current;
             runOnMainSync(service::setDemo);
             waitFor(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"), "demo initialization");
+            if (throughputOnly) {
+                throughput();
+                result.putString("stream", "REQ-022 simulated throughput acceptance passed\n");
+                RecordingExporter.setAuto(getTargetContext(), userAutoExport); restoreAdapterPrefs(adapterPrefs, userAdapter);
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             JSONObject state = service.snapshot();
             require("demo".equals(state.optString("mode")), "Demo must be visibly separate from live");
             require(state.getJSONArray("signals").length() == 50, "Expanded semantic catalog");
@@ -260,12 +273,7 @@ public final class AcceptanceRunner extends Instrumentation {
             passed("#382 UI text (REQ-039.6/.7/.8/.11): the card names goals in progress with their remaining time, a goal that waits for a higher one, 'warm not yet reached' without a verdict, unknown conditions and unreachable goals with their reason, skipped signals with their retry time and the stop reason; a replay that ends with the stop shows the recorded history, a replay without events says so; a named recording of the selection is refused with a reason while smart is active; every unselected component entry is listed with its own reason");
             MeasurementGapAcceptance.run(service,getTargetContext(),tab -> tabText(activity,tab));
             passed("REQ-037 measurement gap (#314): rules on a supplied clock (10 s of attempted reads without a finite value, unsupported/never-successful/unselected signals never start one, a fast signal failing is no gap until the slow previously successful signal also failed or while it succeeds, 5 s probes of previously successful signals only, first finite value recovers, selection change and stop); real service against a fake adapter: values, individual unsupported and failing signals next to successes without a gap, sustained silence gives 'Keine aktuellen Messwerte' with no ignition/adapter/vehicle claim, probe cadence at most one per 5 s across a selection change and a job, recovery restores polling, unknown trigger values never zero; recording holds measurement.gap start / resume after a forced rotation / end recovered / end stopped, replay shows each file without traffic, older recordings open without a gap");
-            ThroughputAcceptance.run(service,getTargetContext(),new ThroughputAcceptance.Ui(){
-                public String text(String tab) throws Exception { return tabText(activity,tab); }
-                public Boolean enabled(String label,boolean expected) throws Exception { 
-                    Boolean now=null; for(int i=0;i<50;i++) { now=onMain(() -> { findButton(activity.getWindow().getDecorView(),"Diagnose").performClick(); /* re-renders from the current state: the paused Activity does not poll */ UiNav.openMoreChecks(activity); Button b=findButton(activity.getWindow().getDecorView(),label); return b==null?null:b.isEnabled(); }); if(now!=null&&now==expected) break; SystemClock.sleep(100); }
-                    return now; }
-            });
+            throughput();
             passed("Adapter throughput job (REQ-022): unavailable with a reason in demo, not connected and replay without any traffic; live and ready runs the closed job against the simulated adapter (6 PIDs x 10 reads with median/p90/reads per second, multi-PID with 2, 3 and 6 PIDs decoded per PID: full, full, rejected), own complete recording with every TX/RX and the result, summary card in Diagnose, replay re-derives the same summary (real multi-PID answers of a vehicle remain for #178)");
             capture(activity,"Diagnose","acceptance-diagnose.png");
             runOnMainSync(activity::recreate);
@@ -290,6 +298,25 @@ public final class AcceptanceRunner extends Instrumentation {
             RecordingExporter.setAuto(getTargetContext(), userAutoExport); restoreAdapterPrefs(adapterPrefs, userAdapter);
             finish(Activity.RESULT_CANCELED,result);
         }
+    }
+    private void throughput() throws Exception {
+        ThroughputAcceptance.run(service,getTargetContext(),new ThroughputAcceptance.Ui(){
+            public String text(String tab) throws Exception { return tabText(activity,tab); }
+            public Boolean enabled(String label,boolean expected) throws Exception {
+                Boolean now=null;
+                for(int i=0;i<50;i++) {
+                    now=onMain(() -> {
+                        findButton(activity.getWindow().getDecorView(),"Diagnose").performClick();
+                        UiNav.openMoreChecks(activity);
+                        Button b=findButton(activity.getWindow().getDecorView(),label);
+                        return b==null?null:b.isEnabled();
+                    });
+                    if(now!=null&&now==expected) break;
+                    SystemClock.sleep(100);
+                }
+                return now;
+            }
+        });
     }
     private static void restoreAdapterPrefs(android.content.SharedPreferences prefs, java.util.Map<String, ?> saved) {
         android.content.SharedPreferences.Editor editor = prefs.edit().clear();

@@ -4,7 +4,8 @@
 //! Evidence JSON (recorded by the live job, re-read by replay):
 //! `phase1_reads: [{semantic, elapsed_ms, response|null, error|null, observations}]`,
 //! `phase2_requests: [{semantic: [..], command, elapsed_ms, payload|null, error|null, observations}]`,
-//! `truncated`, `phase2_note`. Timings come from the recorded `elapsed_ms`.
+//! `truncated`, `phase2_note`, `phase1_elapsed_ns`. Per-read and multi-PID timings
+//! come from `elapsed_ms`; the rate uses `phase1_elapsed_ns` when it is recorded.
 use serde_json::{json, Map, Value};
 
 use crate::ReadRequest;
@@ -173,8 +174,14 @@ pub(crate) fn derive(evidence: &Value) -> Result<Value, String> {
         })
         .collect();
     let (median, p90) = median_p90(&ok_total);
-    let reads_per_s = (elapsed_total > 0.0 && !ok_total.is_empty())
-        .then(|| round1(ok_total.len() as f64 / (elapsed_total / 1000.0)));
+    // Older captures only have rounded per-read timings. Never use the full job
+    // duration here: it includes the separate multi-PID phase.
+    let elapsed_s = evidence
+        .get("phase1_elapsed_ns")
+        .and_then(Value::as_u64)
+        .map_or(elapsed_total / 1_000.0, |ns| ns as f64 / 1_000_000_000.0);
+    let reads_per_s = (elapsed_s > 0.0 && !ok_total.is_empty())
+        .then(|| round1(ok_total.len() as f64 / elapsed_s));
 
     let mut phase2 = Vec::new();
     for request in evidence
@@ -210,8 +217,9 @@ pub(crate) fn derive(evidence: &Value) -> Result<Value, String> {
 }
 
 /// Evidence keys copied next to the derived summary.
-const EVIDENCE_KEYS: [&str; 4] = [
+const EVIDENCE_KEYS: [&str; 5] = [
     "phase1_reads",
+    "phase1_elapsed_ns",
     "phase2_requests",
     "limit_s",
     "total_elapsed_ms",
@@ -245,12 +253,17 @@ pub fn summary_lines(result: &Value) -> Vec<String> {
             .map_or("-".to_string(), |v| format!("{v:.1} {unit}"))
     };
     let overall = &result["phase1"]["overall"];
+    let rate = if overall["reads_per_s"].is_null() && overall["n"].as_u64().unwrap_or(0) > 0 {
+        "timing unavailable".to_owned()
+    } else {
+        f(&overall["reads_per_s"], "reads/s")
+    };
     let mut lines = vec![format!(
         "overall: n={} median {} p90 {} {}{}",
         overall["n"],
         f(&overall["median_ms"], "ms"),
         f(&overall["p90_ms"], "ms"),
-        f(&overall["reads_per_s"], "reads/s"),
+        rate,
         if result["truncated"] == true {
             " (truncated)"
         } else {

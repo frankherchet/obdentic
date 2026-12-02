@@ -53,7 +53,11 @@ final class ThroughputAcceptance {
             require(pids.length() == 6, "REQ-022.2 six PIDs: " + summary);
             for (int i = 0; i < pids.length(); i++) require(pids.getJSONObject(i).getInt("n") == 10 && pids.getJSONObject(i).getInt("errors") == 0 && pids.getJSONObject(i).has("median_ms") && pids.getJSONObject(i).has("p90_ms"), "REQ-022.2 ten reads with median and p90 per PID: " + pids.getJSONObject(i));
             JSONObject overall = summary.getJSONObject("phase1").getJSONObject("overall");
-            require(overall.getInt("n") == 60 && overall.getDouble("reads_per_s") > 0 && overall.has("median_ms") && overall.has("p90_ms"), "REQ-022.2 overall statistics with reads per second > 0: " + overall);
+            long phase1Ns = summary.getLong("phase1_elapsed_ns");
+            double rate = overall.getDouble("reads_per_s");
+            double expectedRate = 60.0 * 1_000_000_000.0 / phase1Ns;
+            require(overall.getInt("n") == 60 && phase1Ns > 0 && Math.abs(rate - expectedRate) <= 0.051
+                && overall.has("median_ms") && overall.has("p90_ms"), "REQ-022.2 rate uses the whole single-read phase: " + overall);
             // REQ-022.3 / .7: 2, 3, 6 PIDs; the simulated adapter answers 2 and 3 and rejects 6
             JSONArray multi = summary.getJSONArray("phase2");
             require(multi.length() == 3, "REQ-022.3 three multi-PID requests: " + multi);
@@ -87,6 +91,18 @@ final class ThroughputAcceptance {
             require(replayed.getJSONObject("phase1").toString().equals(live.getJSONObject("phase1").toString()) && replayed.getJSONArray("phase2").toString().equals(live.getJSONArray("phase2").toString()), "REQ-022.6 replay re-derives the same statistics and outcomes");
             String replayReason = ObdService.throughputBlocker(service.snapshot());
             require(replayReason != null && replayReason.contains("Wiedergabe") && ui.text("Diagnose").contains("Gesamt:") && Boolean.FALSE.equals(ui.enabled(BUTTON, false)), "REQ-022.1/.6 replay: card shown, button disabled with reason: " + replayReason);
+
+            // #399: a legacy capture with no usable timing must not display a numeric rate.
+            File legacy = new File(recordings, "legacy-throughput-" + System.nanoTime() + ".jsonl");
+            Files.write(legacy.toPath(), (
+                "{\"type\":\"session\",\"schema\":\"OBDENTIC-MOBILE\",\"version\":1,\"mode\":\"live\"}\n"
+                + "{\"type\":\"action\",\"action\":\"adapter.throughput\",\"result\":{\"ok\":true,\"data\":"
+                + "{\"phase1_reads\":[{\"semantic\":\"engine.rpm\",\"elapsed_ms\":0.0,\"response\":[65,12,31,64]}]}}}\n"
+                + "{\"type\":\"session_end\",\"reason\":\"completed\"}\n").getBytes(StandardCharsets.UTF_8));
+            service.openRecording(legacy.getName());
+            waitFor(() -> legacy.getName().equals(service.snapshot().optString("replayFile"))
+                && !service.snapshot().optBoolean("busy"), "legacy throughput replay");
+            require(ui.text("Diagnose").contains("Leserate nicht messbar"), "REQ-022.6 legacy timing is explicitly unavailable");
         } finally {
             service.permissionOverride = null; service.bluetoothOverride = null; service.connector = null;
             service.setDemo(); waitFor(() -> service.snapshot().optString("mode").equals("demo") && service.snapshot().optString("phase").equals("ready") && !service.snapshot().optBoolean("busy") && service.snapshot().optString("recording").isEmpty(), "demo restored after the throughput checks");

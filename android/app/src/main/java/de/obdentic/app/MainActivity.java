@@ -825,7 +825,9 @@ public class MainActivity extends Activity {
     }
     private void showThroughput(LinearLayout c,JSONObject t){
         JSONObject overall=t.optJSONObject("phase1")==null?new JSONObject():t.optJSONObject("phase1").optJSONObject("overall");if(overall==null)overall=new JSONObject();
-        note(c,"Gesamt: "+(overall.isNull("reads_per_s")?"—":MeasurementFormat.formatMeasurement(overall.optDouble("reads_per_s"),"Lesungen/s"))+" · Median "+ms(overall,"median_ms")+" · P90 "+ms(overall,"p90_ms")+" ("+overall.optInt("n")+" Lesungen)",TEXT);
+        int reads=overall.optInt("n");
+        String rate=overall.isNull("reads_per_s")?(reads>0?"Leserate nicht messbar":"—"):MeasurementFormat.formatMeasurement(overall.optDouble("reads_per_s"),"Lesungen/s");
+        note(c,"Gesamt: "+rate+" · Median "+ms(overall,"median_ms")+" · P90 "+ms(overall,"p90_ms")+" ("+reads+" Lesungen)",TEXT);
         JSONArray pids=t.optJSONObject("phase1")==null?null:t.optJSONObject("phase1").optJSONArray("pids");
         for(int i=0;pids!=null&&i<pids.length();i++){JSONObject p=pids.optJSONObject(i);if(p==null)continue;
             smallNote(c,SignalNames.shortName(p.optString("semantic"),p.optString("semantic"))+" · Median "+ms(p,"median_ms")+" · P90 "+ms(p,"p90_ms")+(p.optInt("errors")>0?" · "+p.optInt("errors")+" Fehler":""),MUTED);}
