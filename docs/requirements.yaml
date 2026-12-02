@@ -1717,3 +1717,35 @@ requirements:
         text: "Failure condition the validator cannot be installed or run → try again: The job fails instead of passing or skipping the check, and re-running the job repeats the installation."
       - id: REQ-056.5
         text: "Normal flow: The same check runs locally with one documented command from the repository root and gives the same verdict as CI; validator, its libraries and the CI action that provides it are pinned to exact versions."
+
+  - id: REQ-057
+    title: Decide a live connection's automatic work in one plan testable without a phone
+    type: constraint
+    priority: should
+    status: accepted
+    source: "Architecture review 2026-11-13 (#303); refinement with @frankherchet"
+    depends_on: [REQ-020, REQ-030, REQ-034]
+    description: >
+      The automatic work that follows a live connection or a manual vehicle inventory (ECU identification,
+      availability check, fault-code scan, resume of an interrupted named recording) is decided by one
+      plan that takes events and returns commands from a closed set. The Android service only executes
+      the commands. First slice only; recording start, rotation, sealing and export, and the static
+      test flags are separate issues. Observable behavior of REQ-020.7/.8, REQ-030.4/.7 and REQ-034.1
+      stays the same.
+    acceptance:
+      - id: REQ-057.1
+        text: "Normal flow: After a successful inventory of a live connection, the plan returns commands in this order and no others: ECU identification when the manufacturer is identified, the availability check only when that connection created a new vehicle record, the fault-code scan once when its setting is on, then the resume of an interrupted named recording once. For an unidentified manufacturer it returns only the scan and the resume. A JVM test on the plan alone (no phone, no Android classes) covers each combination of manufacturer, vehicle outcome and scan setting."
+      - id: REQ-057.2
+        text: "Normal flow: After a successful manual inventory in a ready live session, the plan returns ECU identification, the availability check and, when its setting is on, the fault-code scan, with the same job-finished, failure and stale rules as REQ-057.1; no resume is returned."
+      - id: REQ-057.3
+        text: "Failure condition the inventory failed → back on track: The plan returns no automatic job; in a live session it still returns the resume of an interrupted named recording once (REQ-020.8 has no inventory condition). Failure condition the mode is demo or replay → safe stop: The plan returns no automatic job and no resume."
+      - id: REQ-057.4
+        text: "Failure condition an automatic job fails or is rejected as busy or blocked → back on track: The remaining survey jobs of that connection are dropped, the fault-code scan and the resume still follow once each, nothing is repeated, and the dropped jobs leave nothing queued that a later user job could start."
+      - id: REQ-057.5
+        text: "Failure condition an event carries the token of a connection that has been disconnected, lost or replaced → safe stop: The plan returns no command and its state for the current connection is unchanged."
+      - id: REQ-057.6
+        text: "Failure condition two job requests arrive while no job runs (user and plan, or two taps) → try again: Exactly one job starts; the other is rejected with the busy outcome and changes no plan state."
+      - id: REQ-057.7
+        text: "Normal flow: The command set is closed: ECU identification, availability check, fault-code scan and resume of an interrupted named recording. A resume names only the interrupted profile; a test sequence is never resumed. The plan emits no raw request, address, service or write."
+      - id: REQ-057.8
+        text: "Normal flow: The existing automatic-job, resume and fault-code-scan acceptance checks (REQ-020.7/.8, REQ-030.4/.7, REQ-034.1) pass unchanged against the service that executes the plan, and one acceptance run with the automatic survey and fault-code scan switched on reconnects, runs the jobs in the order of REQ-057.1 and resumes the named recording."

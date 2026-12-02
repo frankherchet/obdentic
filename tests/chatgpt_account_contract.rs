@@ -80,15 +80,24 @@ fn req_044_3_manifest_declares_internet_and_the_service_permission_on_single_lin
     assert!(!manifest.contains("EXTERNAL_STORAGE"));
 }
 
-// REQ-044.3
+// REQ-044.3; REQ-057: the app declares no library. JUnit 4 as `testImplementation` is the only test-only dependency.
 #[test]
 fn req_044_3_no_gradle_dependency_is_added() {
     for file in ["android/app/build.gradle", "android/build.gradle"] {
         let gradle = read(file);
-        assert!(
-            !gradle.contains("dependencies"),
-            "{file} declares a dependency"
-        );
+        let mut inside = false;
+        for line in gradle.lines().map(str::trim) {
+            if line.starts_with("dependencies") {
+                inside = true;
+            } else if inside && line == "}" {
+                inside = false;
+            } else if inside && !line.is_empty() {
+                assert!(
+                    line.starts_with("testImplementation 'junit:junit:"),
+                    "{file} declares a dependency: {line}"
+                );
+            }
+        }
         assert!(
             !gradle.contains("implementation") && !gradle.contains("compileOnly"),
             "{file} declares a library"
