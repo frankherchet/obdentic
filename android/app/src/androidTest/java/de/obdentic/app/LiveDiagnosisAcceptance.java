@@ -62,7 +62,8 @@ final class LiveDiagnosisAcceptance {
             finished.countDown();
         }
         void expect(String expected) throws InterruptedException {
-            require(finished.await(15, TimeUnit.SECONDS), "no terminal status: " + expected);
+            // A phone writes the local audit slower than the emulator; the diagnosis itself stops at 60 s.
+            require(finished.await(70, TimeUnit.SECONDS), "no terminal status: " + expected);
             require(expected.equals(outcome), "expected " + expected + ", got " + outcome);
         }
     }
