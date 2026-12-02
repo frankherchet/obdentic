@@ -4,7 +4,8 @@
 //! Evidence JSON (recorded by the live job, re-read by replay):
 //! `phase1_reads: [{semantic, elapsed_ms, response|null, error|null, observations}]`,
 //! `phase2_requests: [{semantic: [..], command, elapsed_ms, payload|null, error|null, observations}]`,
-//! `truncated`, `phase2_note`. Timings come from the recorded `elapsed_ms`.
+//! `truncated`, `phase2_note`, `phase1_elapsed_ns`. Per-read and multi-PID timings
+//! come from `elapsed_ms`; the rate uses `phase1_elapsed_ns` when it is recorded.
 use serde_json::{json, Map, Value};
 
 use crate::ReadRequest;
