@@ -14,10 +14,26 @@ final class SharedFixtureLink implements ObdService.Link {
     private final JSONObject fixture;
     private final ObdService service;
     private final Method wire;
-    final List<String> commands = new ArrayList<>();
-    private boolean open = true, targeted, broken;
+    final List<String> commands = java.util.Collections.synchronizedList(new ArrayList<>());
+    private volatile boolean open = true;
+    private boolean targeted, broken;
+    private final boolean reportsSpeed;
+    volatile Integer speed;
+    volatile Hold hold;
+
+    static final class Hold {
+        final String command;
+        final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        Hold(String command) { this.command = command; }
+    }
 
     SharedFixtureLink(Context testContext, ObdService service) throws Exception {
+        this(testContext, service, false);
+    }
+
+    SharedFixtureLink(Context testContext, ObdService service, boolean reportsSpeed) throws Exception {
+        this.reportsSpeed = reportsSpeed;
         try (java.io.InputStream in = testContext.getAssets().open("virtual-vehicle.json")) {
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
             byte[] buffer = new byte[4096];
@@ -32,9 +48,16 @@ final class SharedFixtureLink implements ObdService.Link {
     public void close() { open = false; }
     public synchronized String exchange(String command, long timeoutMs) throws Exception {
         if (!open) throw new java.io.IOException("link closed");
-        commands.add(command);
+        String normalized = command.trim().toUpperCase(Locale.ROOT);
+        commands.add(normalized);
         wire.invoke(service, "TX", command);
-        String response = respond(command.trim().toUpperCase(Locale.ROOT));
+        Hold current = hold;
+        if (current != null && current.command.equals(normalized)) {
+            hold = null;
+            current.entered.countDown();
+            if (!current.release.await(8, java.util.concurrent.TimeUnit.SECONDS)) throw new java.io.IOException("fixture exchange timed out");
+        }
+        String response = respond(normalized);
         wire.invoke(service, "RX", response);
         return response;
     }
@@ -54,9 +77,13 @@ final class SharedFixtureLink implements ObdService.Link {
             long bitmap = 0;
             java.util.Iterator<String> keys = fixture.getJSONObject("pids").keys();
             while (keys.hasNext()) { int pid = Integer.parseInt(keys.next(), 16); if (pid > 0 && pid <= 32) bitmap |= 1L << (32 - pid); }
+            if (reportsSpeed) bitmap |= 1L << (32 - 0x0d);
             payload = String.format(Locale.ROOT, "4100%08X", bitmap);
         } else if (command.startsWith("01") && command.length() == 4) {
-            String value = fixture.getJSONObject("pids").optString(command.substring(2), "");
+            Integer observed = speed;
+            String value = reportsSpeed && command.equals("010D")
+                ? (observed == null ? "" : String.format(Locale.ROOT, "%02X", observed))
+                : fixture.getJSONObject("pids").optString(command.substring(2), "");
             if (!value.isEmpty()) payload = "41" + command.substring(2) + value;
         } else if (command.equals("03") || command.equals("07")) {
             JSONArray codes = fixture.getJSONArray(command.equals("03") ? "stored_dtcs" : "pending_dtcs");

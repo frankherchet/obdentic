@@ -45,7 +45,10 @@ final class AgentAuditAcceptance {
         String previous = AgentAuditStorage.folder(check.target);
         AgentAuditStorage.allowTestProvider(check.authority);
         check.tree = DocumentsContract.buildTreeDocumentUri(check.authority, AuditTestProvider.ROOT_ID);
-        try { check.grant(); check.fresh(); check.sharedDiagnosis(); }
+        try {
+            check.grant(); check.fresh(); check.sharedDiagnosis();
+            check.fresh(); LiveDiagnosisAcceptance.run(check.inst, check::readLiveDiagnosis);
+        }
         finally {
             try { check.clear(); } catch (Exception ignored) { }
             AgentAuditStorage.allowTestProvider("");
@@ -631,18 +634,26 @@ final class AgentAuditAcceptance {
     }
 
     private JSONArray readRecordingDiagnosis(String outcome) throws Exception {
+        return readDiagnosis("recording-diagnosis-v1", outcome);
+    }
+
+    private JSONArray readLiveDiagnosis(String outcome) throws Exception {
+        return readDiagnosis("live-diagnosis-v1", outcome);
+    }
+
+    private JSONArray readDiagnosis(String version, String outcome) throws Exception {
         for (String[] child : children()) {
             String[] lines = text(document(child[0])).split("\n");
             if (lines.length < 2) continue;
             JSONObject first = new JSONObject(lines[0]).getJSONObject("data");
-            if (!"recording-diagnosis-v1".equals(first.optString("runtime_version"))) continue;
+            if (!version.equals(first.optString("runtime_version"))) continue;
             JSONObject end = new JSONObject(lines[lines.length - 1]);
             if (!"session_end".equals(end.optString("type")) || !outcome.equals(end.getJSONObject("data").optString("diagnosis_status"))) continue;
             JSONArray events = new JSONArray();
             for (String line : lines) events.put(new JSONObject(line));
             return events;
         }
-        throw new AssertionError("recording diagnosis audit missing for " + outcome);
+        throw new AssertionError(version + " audit missing for " + outcome);
     }
     private interface SharedReady { boolean get() throws Exception; }
     private static void awaitShared(SharedReady ready) throws Exception {

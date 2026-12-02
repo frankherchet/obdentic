@@ -426,6 +426,13 @@ public class MainActivity extends Activity {
             recordingDiagnosis.show();
         } catch(java.io.IOException e){toast(e.getMessage());}
     }
+    private void openLiveDiagnosis(){
+        RecordingDiagnosis.LiveSource source=service().liveDiagnosisSource();
+        String blocked=source.gate();
+        if(blocked!=null){toast(RecordingDiagnosisDialog.message(blocked,true));return;}
+        recordingDiagnosis=new RecordingDiagnosisDialog(this,source);
+        recordingDiagnosis.show();
+    }
     private void live(){
         title("Live");
         String mode=state.optString("mode","live");boolean replay=mode.equals("replay"),ready=state.optString("phase").equals("ready");
@@ -767,6 +774,11 @@ public class MainActivity extends Activity {
         JSONObject vehicle=state.optJSONObject("vehicle");boolean inventoryShown=vehicle!=null&&vehicle.length()>0;
         if(!inventoryShown)smallNote(v,lastFailed.equals("inventory")?"Beim letzten Versuch nicht erfasst":"Noch nicht erfasst · liest FIN und antwortende Steuergeräte",MUTED);
         if(inventoryShown)showInventory(vehicle);
+        if("live".equals(state.optString("mode"))&&"ready".equals(state.optString("phase"))){
+            LinearLayout assistant=card();note(assistant,"LIVE-DIAGNOSE MIT CHATGPT",ACCENT);
+            smallNote(assistant,"Nur im Stand bei aktuell gemessenen 0 km/h. Liest vorhandene Signale und Fehlercodes, ändert nichts.",MUTED);
+            addButton(assistant,"Live-Diagnose öffnen",()->act(this::openLiveDiagnosis));
+        }
         boolean extended=udsActive(state);
         if(extended)udsSessionCard(); // the way back to the standard session stays reachable without opening the checks
         Button more=addButton(body,moreChecks?"Weitere Prüfungen ausblenden":"Weitere Prüfungen anzeigen",()->{moreChecks=!moreChecks;structure="";refresh();});

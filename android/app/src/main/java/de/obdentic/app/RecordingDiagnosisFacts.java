@@ -9,7 +9,7 @@ import java.util.Set;
 
 /** A closed, recording-local projection; source strings are never copied to the wire. */
 public final class RecordingDiagnosisFacts {
-    private static final Set<String> SEMANTICS = new HashSet<>(Arrays.asList(
+    static final Set<String> SEMANTICS = java.util.Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
         "engine.rpm", "engine.coolant_temperature", "vehicle.speed", "engine.maf", "engine.load",
         "engine.intake_manifold_pressure", "engine.intake_air_temperature", "engine.egr.commanded",
         "engine.egr.error", "engine.runtime", "engine.relative_throttle", "engine.barometric_pressure",
@@ -18,9 +18,9 @@ public final class RecordingDiagnosisFacts {
         "engine.short_term_fuel_trim_bank2", "engine.long_term_fuel_trim_bank2",
         "engine.absolute_load", "engine.fuel_rate", "vehicle.ambient_air_temperature",
         "egr.valve_duty", "egr.low_pressure_closing", "engine.boost_pressure_actual",
-        "engine.boost_pressure_commanded"));
-    private static final Set<String> UNITS = new HashSet<>(Arrays.asList(
-        "rpm", "°C", "km/h", "g/s", "%", "kPa", "bar", "mbar", "V", "s", "l/h", "mg/stroke"));
+        "engine.boost_pressure_commanded")));
+    static final Set<String> UNITS = java.util.Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        "rpm", "°C", "km/h", "g/s", "%", "kPa", "bar", "mbar", "V", "s", "l/h", "mg/stroke")));
     private static final Set<String> AVAILABILITY = new HashSet<>(Arrays.asList(
         "answered", "not_answered", "rejected", "unsupported", "available", "unavailable", "failed", "unknown"));
 
@@ -114,7 +114,7 @@ public final class RecordingDiagnosisFacts {
         Object line = location.opt("event_line");
         return line instanceof Number && ((Number) line).longValue() > 0;
     }
-    private static String freshness(String value) {
+    static String freshness(String value) {
         return value.equals("fresh") || value.equals("stale") ? value : "unknown";
     }
     private static JSONObject copyFact(JSONObject fact) throws JSONException {

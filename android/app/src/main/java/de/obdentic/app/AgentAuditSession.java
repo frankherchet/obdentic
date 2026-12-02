@@ -216,7 +216,11 @@ public final class AgentAuditSession {
             synchronized (LOCK) {
                 if (active != this || failed || ended) throw new IOException("Werkzeug abgebrochen");
                 append("tool_dispatched", new JSONObject(), turnId, requestId, callId);
-                JSONObject end = new JSONObject().put("status", "completed").put("result", result.local);
+                JSONObject interrupted = result.local.optJSONObject("interrupted");
+                JSONObject end = new JSONObject().put("status", interrupted == null ? "completed" : interrupted.getString("status"))
+                    .put("result", result.local);
+                if (interrupted != null) end.put("exchange", interrupted.getString("exchange"))
+                    .put("completed_exchanges", interrupted.getInt("completed_exchanges"));
                 if (result.sentExternally != null) end.put("sent_external", result.sentExternally);
                 if (result.evidenceRef != null) end.put("evidence_ref", result.evidenceRef);
                 append("tool_end", end, turnId, requestId, callId);
@@ -224,7 +228,8 @@ public final class AgentAuditSession {
         } catch (Exception e) {
             synchronized (LOCK) {
                 if (active == this && !failed && !ended) {
-                    try { append("tool_end", new JSONObject().put("status", "error"), turnId, requestId, callId); }
+                    String status = e instanceof ModelFailure ? ((ModelFailure) e).outcome : "error";
+                    try { append("tool_end", new JSONObject().put("status", status), turnId, requestId, callId); }
                     catch (JSONException invalid) { throw new IOException("Werkzeug konnte nicht protokolliert werden"); }
                 }
             }

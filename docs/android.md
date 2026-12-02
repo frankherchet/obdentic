@@ -986,6 +986,32 @@ automatisch wiederholt. Die lokale Prüfung kann das Audit ohne Modell oder
 Fahrzeug nachvollziehen. `SharedDiagnosisRunner` prüft die Aufnahme-Diagnose
 mit der synthetischen EGR/MAF-Aufnahme ohne Cloud- oder Fahrzeugzugriff.
 
+## Diagnose in der Live-Verbindung (REQ-051)
+
+Öffne unter **Diagnose** die **Live-Diagnose** und tippe **Prüfe mein Auto**.
+Die bestehende Verbindung muss im Stand eine aktuelle Messung von 0 km/h
+liefern. Ohne gültigen Wert aus den letzten zehn Sekunden wird keine Diagnose
+gestartet; die App fragt die Geschwindigkeit dafür nicht extra ab. Bei Fahrt,
+veraltetem Wert oder Verbindungswechsel endet die Diagnose und startet nicht
+automatisch neu. Ein laufender Diagnoseauftrag oder eine Smart-Analyse wird
+nicht unterbrochen; versuche es danach erneut.
+
+Die App liest nur verfügbare Messwerte und Fehlercodes. Sie ändert keine
+Diagnosesitzung und löscht keine Fehler. Jede Modellanfrage braucht eine
+eigene Vorschau und Freigabe. Die Grenzen sind 60 Sekunden ab Diagnosestart,
+vier Modellanfragen, zwölf Werkzeugvorschläge und 128 KiB pro Anfrage; wenn
+eine Grenze der Live-Verbindung früher greift, gilt diese. Ein Abbruch stoppt
+sofort weitere Anfragen; ein bereits begonnener Austausch darf noch innerhalb
+seiner normalen Zeitgrenze enden.
+
+Belegnummern verweisen lokal auf Datei und Byteposition. Bei laufender
+Aufzeichnung stehen die Ereignisse dort, sonst in einem separaten privaten
+Diagnosemitschnitt (`diagnosis-captures/`). Für die Offline-Prüfung legst du
+die referenzierten Mitschnitte neben die Auditdatei; der Inspektor prüft die
+genaue Ereigniszeile. Rohdaten, Kennungen und die lokalen Belegpositionen
+werden nicht an ChatGPT gesendet. `SharedDiagnosisRunner` prüft den Ablauf mit
+dem virtuellen Adapter; die echte Fahrzeugabnahme bleibt in #330.
+
 ## Acceptance
 
 Live cards and the signal chooser show short German names from `SignalNames` (no semantic ids, at most two decimals).

@@ -59,8 +59,9 @@ final class BleTransport implements ObdService.Link {
     public String exchange(String command, long timeoutMs) throws Exception {
         synchronized (lock) {
             if (!ready || closed) throw new IOException("Adapter disconnected");
-            received.setLength(0); waiting = true;
+            received.setLength(0);
             log.line("TX", command);
+            waiting = true;
             long until = SystemClock.elapsedRealtime() + Math.max(1, Math.min(timeoutMs, 60000));
             try {
                 byte[] bytes = command.getBytes(StandardCharsets.US_ASCII);
