@@ -1265,7 +1265,7 @@ requirements:
       - id: REQ-045.7
         text: "Normal flow: A memo read and mutation, a Knowledge lookup and a recording query use the same tool lifecycle audit. For each, the complete local outcome is distinguishable from the exact subset sent externally."
       - id: REQ-045.8
-        text: "Failure condition the user denies initial or renewed disclosure → safe stop: Record the decision. For initial denial make zero external requests for this diagnosis. For later denial retain the previously approved exchanges in the audit, never dispatch the denied request, and send nothing further for that diagnosis."
+        text: "Failure condition the user does not start a diagnosis → safe stop: Make zero external requests. Starting a diagnosis is the disclosure consent; record it once before the first request (amended #410: no in-run denial)."
       - id: REQ-045.9
         text: "Normal flow: Inspecting audit events triggers no tools, model calls or vehicle access."
       - id: REQ-045.10
@@ -1295,7 +1295,7 @@ requirements:
       - id: REQ-045.22
         text: "Failure condition an outgoing diagnostic payload contains disallowed secret material → safe stop: Reject it before sending without logging the forbidden material. Disallowed material is any exact value, or substring of at least 16 characters, of the app's current access, refresh or ID token, client ID, authorization code, or the PKCE verifier or state of a running sign-in, obtained from the account store and sign-in flow; it also includes JWT or Bearer shapes detected using the existing AppLog patterns. Do not use a heuristic classifier. VINs and ECU identifiers are not secret material under this rule. Never alter the private record of a payload that was actually sent to make it appear compliant."
       - id: REQ-045.23
-        text: "Normal flow: Before the first audited session, the user explicitly selects a SAF directory on shared internal device storage provided by a local document provider; cloud providers are not allowed. The app warns that full unencrypted JSONL files will be visible in the file manager and can be copied or backed up outside OBDentic without its export preview. The app itself does not upload or back up the audit or select a remote provider. The model cannot select or change the directory."
+        text: "Normal flow: Before the first audited session, the user explicitly selects a SAF directory on shared internal device storage provided by a local document provider; cloud providers are not allowed. Without such a selection the audit uses the user-selected recording export folder, under the same local-provider rule (amended #410). The app warns that full unencrypted JSONL files will be visible in the file manager and can be copied or backed up outside OBDentic without its export preview. The app itself does not upload or back up the audit or select a remote provider. The model cannot select or change the directory."
       - id: REQ-045.24
         text: "Normal flow: Export through OBDentic requires explicit session selection, a sensitive-data warning and a redaction preview before the user confirms the output; the local source audit remains unchanged. The fixed redaction categories are VIN; ECU identifiers and serials; odometer; adapter and device addresses; and account/e-mail. All categories are preselected. A match is every occurrence, also inside free text, of an exact value the app knows for a category: the VIN and the ECU identifiers and serials of the vehicle record, the odometer values read, the known adapter address and the account e-mail or subject. Unknown values are not guessed and no heuristic pattern is used; the preview shows every match and states \"Erkannt werden nur Werte, die die App kennt.\" File-manager copies are not controlled by this workflow."
       - id: REQ-045.25
@@ -1309,7 +1309,7 @@ requirements:
       - id: REQ-045.29
         text: "Normal flow: Starting at 80% of the 256 MiB total audit budget, show a storage warning before more work. Count persisted audit bytes in the selected directory, including active and incomplete sessions."
       - id: REQ-045.30
-        text: "Failure condition an append would exceed 256 MiB total or 32 MiB for one session → safe stop: An append fitting exactly is allowed; the first append exceeding a cap is refused without truncating an event or deleting unexpired history. Apply the persistence stop rules. This guarantee applies while nobody but OBDentic changes the selected folder. If a third-party change is detectable, including a different size, different file identity or unknown file, append nothing more and fail closed. A change racing the check remains a residual risk."
+        text: "Failure condition an append would exceed 256 MiB total or 32 MiB for one session → safe stop: An append fitting exactly is allowed; the first append exceeding a cap is refused without truncating an event or deleting unexpired history. Apply the persistence stop rules. This guarantee applies while nobody but OBDentic changes the selected folder. If a third-party change to audit files is detectable, including a different size, different file identity or unknown audit file, append nothing more and fail closed. A change racing the check remains a residual risk."
       - id: REQ-045.31
         text: "Failure condition an encoded JSONL event would exceed 2 MiB → safe stop: Accept an event at the byte limit if the other budgets allow it; refuse a larger event without truncation and follow the persistence stop rules."
       - id: REQ-045.32
@@ -1536,23 +1536,23 @@ requirements:
         text: "Failure condition one projected result cannot fit in the 64 KiB page by itself → try again: Return a typed output limit and allow a narrower projection. Do not silently skip the event or return a cursor that cannot advance."
 
   - id: REQ-050
-    title: Run a typed assistant diagnosis on one selected saved recording
+    title: Run a one-tap assistant diagnosis on one selected saved recording
     type: functional
     priority: should
     status: accepted
     source: "M6 Android assistant kickoff; offline recording diagnosis"
     depends_on: [REQ-041, REQ-042, REQ-043, REQ-044, REQ-045, REQ-046]
     description: >
-      The user opens an existing saved recording and types the fixed diagnosis
-      question “Prüfe mein Auto”.
+      The user opens an existing saved recording and starts the diagnosis with one
+      tap; the fixed task “Prüfe mein Auto” is sent to the model (amended #410).
       Diagnosis does not require a connected vehicle; deterministic acceptance
       uses a scripted client offline. Real cloud inference is separate and
       optional, and does not replace local replay.
     acceptance:
       - id: REQ-050.1
-        text: "Normal flow: In the saved recording replay the user can type the fixed question ‘Prüfe mein Auto’ with that recording identified and fixed for the diagnosis. No other question starts this diagnosis. In a fully offline scripted EGR/MAF fixture it uses the existing recording tool, starts zero adapter and network requests, and returns findings, uncertainty, missing evidence and resolvable recording-event references."
+        text: "Normal flow: In the saved recording replay one tap on the diagnosis button starts the diagnosis of that recording, identified and fixed for the diagnosis; no text input is needed and the model receives the fixed task ‘Prüfe mein Auto’ (amended #410). In a fully offline scripted EGR/MAF fixture it uses the existing recording tool, starts zero adapter and network requests, and returns findings, uncertainty, missing evidence and resolvable recording-event references."
       - id: REQ-050.2
-        text: "Normal flow: Before the first eligible cloud request, show the diagnostic facts and metadata about to leave the app. A later request with new diagnostic content requires renewed confirmation; the full request preview remains inspectable. Only approved semantic excerpts and reviewed necessary instructions/tool data are sent, never a full recording, raw frames, VIN, ECU or adapter identifiers, or credential data in the diagnostic JSON."
+        text: "Normal flow: The start tap is the consent to send the diagnosis facts to ChatGPT; the audit records this disclosure once before the first request and records every request exactly as sent (amended #410: no per-request preview). Only semantic excerpts and reviewed necessary instructions/tool data are sent, never a full recording, raw frames, VIN, ECU or adapter identifiers, or credential data in the diagnostic JSON."
       - id: REQ-050.3
         text: "Normal flow: A user-started diagnosis reports progress, attempts at most four model requests and processes at most twelve tool proposals including refusals. Set a monotonic 60-second diagnosis deadline from the first model attempt. At the deadline the runtime stops the diagnosis, cancels any in-flight model request and starts no more work; an already-started live exchange is governed by REQ-051.7."
       - id: REQ-050.4
@@ -1562,7 +1562,7 @@ requirements:
       - id: REQ-050.6
         text: "Failure condition the recording's Knowledge pin does not match → safe stop: Show the pin mismatch, start no inference with the recording evidence, and do not silently replay or decode against another revision."
       - id: REQ-050.7
-        text: "Failure condition the user declines disclosure or no eligible ChatGPT-plan permission is active → different success: Initial denial or missing permission prevents any cloud diagnosis request from starting. Renewed denial stops further sends and preserves already approved exchanges as specified in REQ-045.8. Local replay remains usable; no alternative billing route or API key is offered."
+        text: "Failure condition no eligible ChatGPT-plan permission is active → different success: No cloud diagnosis request starts. Local replay remains usable; no alternative billing route or API key is offered. (Amended #410: there is no disclosure denial; not starting is the way to send nothing.)"
       - id: REQ-050.8
         text: "Failure condition a reply requests a live read, a mutation, raw protocol, an unselected recording or an unknown tool → safe stop: Return a typed refusal before transport or unauthorized file access. Use only the tool bridge's current, closed recording vocabulary."
       - id: REQ-050.9
@@ -1572,32 +1572,33 @@ requirements:
       - id: REQ-050.11
         text: "Failure condition evidence is absent, stale or not attributable to the selected recording → different success: Leave the fact unknown or explicitly stale and distinguish any inference from evidence; never present an unknown fact as zero or evidence of health."
       - id: REQ-050.12
-        text: "Failure condition the next serialized diagnostic request exceeds 128 KiB UTF-8 JSON → try again: Show the size limit before dispatch and let the user reduce context explicitly. Do not send a truncated or recomposed payload without new preview and confirmation."
+        text: "Failure condition the next serialized diagnostic request exceeds 128 KiB UTF-8 JSON → safe stop: End the diagnosis with the size-limit outcome before dispatch. Do not send a truncated or recomposed payload (amended #410: no interactive reduction)."
       - id: REQ-050.13
         text: "Normal flow: The approved saved-recording cloud request contains the fixed question, reviewed static instructions and tool declarations, necessary model and protocol metadata, and only a closed projection of selected recording facts. The projection admits reviewed semantic signal names, decoded numeric values and their units, known diagnostic trouble codes, typed availability and freshness, and session-local evidence numbers. The app resolves those numbers to recording events locally. Given a local result with responder IDs, paths, absolute timestamps, raw data or arbitrary text in errors or notes, none of those fields appears in the previewed or dispatched diagnostic JSON."
       - id: REQ-050.14
         text: "Failure condition the model returns text, an unknown tool, or invalid tool arguments that contain material outside the approved request contract → safe stop for that content: Never echo it into a later request. A follow-up may include only necessary provider correlation metadata, validated closed tool calls and typed permitted results or refusal codes. An offline test injects identifier markers into model text and invalid arguments and verifies that none of the markers appears in any subsequent cloud request. Preserve the actual received content in the local audit as required by REQ-045."
 
   - id: REQ-051
-    title: Run a bounded typed assistant diagnosis in an existing live vehicle session
+    title: Run a bounded one-tap assistant diagnosis in an existing live vehicle session
     type: functional
     priority: should
     status: accepted
     source: "M6 Android assistant kickoff; live session diagnosis"
     depends_on: [REQ-041, REQ-045, REQ-046, REQ-050]
     description: >
-      A user can ask a typed diagnostic question while the vehicle is stationary.
+      A user can start a diagnosis with one tap at any time during a live session,
+      also while driving (amended #410; previously stationary only).
       The existing session owner executes only supported read-only work; the
       runtime, private-data disclosure rules and audit are shared with recording diagnosis.
     acceptance:
       - id: REQ-051.1
-        text: "Normal flow: A user starts a typed diagnosis in a connected session with fresh observed vehicle speed zero. The assistant shows the active source, read progress and cancellation, obtains only currently supported typed facts from the existing session owner, and finishes with facts, uncertainty and exact capture evidence references."
+        text: "Normal flow: A user starts the diagnosis with one tap in a connected session, at any vehicle speed (amended #410). The assistant shows the active source, read progress and cancellation, obtains only currently supported typed facts from the existing session owner, and finishes with facts, uncertainty and exact capture evidence references."
       - id: REQ-051.2
-        text: "Normal flow: Use the same four-attempt, twelve-proposal, 60-second and 128 KiB request ceilings, preview/confirmation and actual-send audit as recorded diagnosis. Also enforce REQ-041 live budgets and existing session rules; the stricter applicable budget always wins. No second owner, new restricted diagnostic session, raw operation or write is exposed."
+        text: "Normal flow: Use the same four-attempt, twelve-proposal, 60-second and 128 KiB request ceilings, start-tap consent and actual-send audit as recorded diagnosis. Also enforce REQ-041 live budgets and existing session rules; the stricter applicable budget always wins. No second owner, new restricted diagnostic session, raw operation or write is exposed."
       - id: REQ-051.3
         text: "Failure condition the session owner is busy with a job or observation that cannot share the serialized path → try again: Return the existing busy outcome without queueing, preempting that job, or taking another connection; the user may explicitly try again."
       - id: REQ-051.4
-        text: "Failure condition speed is nonzero, unknown, or stale under the existing 10-second freshness contract → safe stop: Do not start the interactive live diagnosis, or stop starting work if the condition changes during it. Do not prompt for more input while movement is possible, start new probing solely to establish stationary state, or auto-resume."
+        text: "Normal flow (amended #410, replaces the stationary gate): Vehicle speed neither blocks nor stops the live diagnosis; it may start and run while driving. The app asks for no input during the run and does not probe speed for it."
       - id: REQ-051.5
         text: "Failure condition the session disconnects or changes during diagnosis → safe stop: End the affected work, expire affected identifiers and never use late results as evidence for a new session. After reconnecting the user may explicitly start a new diagnosis under a newly confirmed session; no automatic replay."
       - id: REQ-051.6
@@ -1666,7 +1667,7 @@ requirements:
       - id: REQ-054.3
         text: "Failure condition mic permission is denied or the on-device recognizer, selected language or local TTS voice is unavailable → different success: Explain the unavailable option and preserve typing/readable text; do not fall back to a network speech service."
       - id: REQ-054.4
-        text: "Failure condition the user cancels voice, the app leaves the foreground or the live stationary check fails → safe stop: Stop the affected recognition/playback and do not send a late transcript, prompt for attention, or auto-resume. Voice never starts its own adapter traffic."
+        text: "Failure condition the user cancels voice, the app leaves the foreground or the live session changes → safe stop: Stop the affected recognition/playback and do not send a late transcript, prompt for attention, or auto-resume. Voice never starts its own adapter traffic."
 
   - id: REQ-055
     title: Organize the Android app by user tasks instead of subsystems
