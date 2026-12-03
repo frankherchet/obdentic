@@ -45,7 +45,12 @@ public final class AgentAuditCatalog {
                 if (now.length() != 0) throw new IOException("Unbekannter Inhalt im Protokollordner");
                 remember(context, tree);
             } else {
-                try { expected = new JSONObject(saved); expectedTree = tree.toString(); }
+                try {
+                    expected = new JSONObject(saved); expectedTree = tree.toString();
+                    // #410: a baseline stored before only audit files were tracked may list other files of the folder
+                    org.json.JSONArray names = expected.names();
+                    for (int i = 0; names != null && i < names.length(); i++) if (!AgentAuditSession.auditFile(names.getString(i))) expected.remove(names.getString(i));
+                }
                 catch (JSONException e) { throw new IOException("Protokollkatalog nicht lesbar"); }
             }
         }
@@ -152,6 +157,8 @@ public final class AgentAuditCatalog {
                 if (c == null) throw new IOException("Protokollordner nicht lesbar");
                 while (c.moveToNext()) {
                     String name = c.getString(1);
+                    // #410: the folder may be the export folder; only audit files belong to the catalog
+                    if (name != null && !AgentAuditSession.auditFile(name)) continue;
                     if (name == null || c.isNull(0) || c.isNull(2) || c.isNull(3) || files.has(name) || c.getLong(2) < 0)
                         throw new IOException("Protokollinhalt nicht eindeutig");
                     files.put(name, new JSONObject().put("id", c.getString(0))

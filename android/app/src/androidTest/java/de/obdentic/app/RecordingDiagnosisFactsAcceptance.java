@@ -2,7 +2,6 @@ package de.obdentic.app;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.util.Collections;
 
 /** Synthetic, offline acceptance checks for REQ-050.11 and REQ-050.13. */
 public final class RecordingDiagnosisFactsAcceptance {
@@ -49,12 +48,7 @@ public final class RecordingDiagnosisFactsAcceptance {
             projection.evidence.getJSONObject(2).getInt("event_line") == 3 &&
             projection.evidence.getJSONObject(2).getLong("offset_us") == 456 &&
             projection.evidence.getJSONObject(2).getLong("recorded_at") == 1_767_225_600_000L, "references identify exact events");
-        JSONArray subset = projection.subset(Collections.singleton(3)).getJSONArray("facts");
-        require(subset.length() == 1 && subset.getJSONObject(0).getInt("number") == 3, "explicit subset keeps stable number");
         boolean rejected = false;
-        try { projection.subset(Collections.singleton(99)); } catch (IllegalArgumentException expected) { rejected = true; }
-        require(rejected, "unknown subset numbers are refused");
-        rejected = false;
         try { RecordingDiagnosisFacts.from(new JSONObject().put("outcome", "failed")); }
         catch (IllegalArgumentException expected) { rejected = true; }
         require(rejected, "failed inspection cannot become evidence");

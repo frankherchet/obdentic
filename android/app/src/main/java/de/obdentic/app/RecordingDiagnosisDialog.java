@@ -11,8 +11,6 @@ import android.widget.TextView;
 import java.io.File;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -25,8 +23,6 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
     private final LinearLayout content;
     private final AlertDialog dialog;
     private final java.util.ArrayList<String> previews = new java.util.ArrayList<>();
-    private AlertDialog choice;
-    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable checkStationary = this::checkStationary;
     private boolean done;
 
@@ -65,7 +61,6 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
         dialog.setOnDismissListener(ignored -> {
             handler.removeCallbacks(checkStationary);
             if (!done) run.cancel();
-            if (choice != null) choice.dismiss();
         });
     }
 
@@ -167,7 +162,6 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
     @Override public void finished(String outcome, String finding, JSONArray evidence) {
         activity.runOnUiThread(() -> {
             done = true;
-            if (choice != null) choice.dismiss();
             if (!dialog.isShowing()) return;
             status.setText(message(outcome, live != null));
             hideKeyboard();

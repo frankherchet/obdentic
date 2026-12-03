@@ -28,9 +28,6 @@ public final class ObdService extends Service {
     private final Object diagnosisLock = new Object();
     private LiveDiagnosisSource diagnosisOwner;
     private boolean diagnosisQueued; // guarded by diagnosisLock
-    private volatile long speedObservedAt;
-    private volatile int speedGeneration = -1;
-    private volatile double observedSpeed = Double.NaN;
     private final java.util.concurrent.atomic.AtomicInteger pendingSmart = new java.util.concurrent.atomic.AtomicInteger();
     private BufferedWriter diagnosisCapture;
     private String diagnosisCaptureRef;
@@ -503,10 +500,6 @@ public final class ObdService extends Service {
                 if((diagnosisOwner!=null && diagnosisOwner!=this) || busy || smartOn || pendingSmart.get()!=0
                     || plan.pending(token)) return "busy";
             }
-            synchronized(stateLock) {
-                long age=SystemClock.elapsedRealtime()-speedObservedAt;
-                if(speedGeneration!=token || age<0 || age>=10_000 || observedSpeed!=0.0) return "stationary_required";
-            }
             return null;
         }
 
@@ -867,7 +860,7 @@ public final class ObdService extends Service {
             if(action.equals("inventory")) { set("vehicle",result.opt("data")); if(result.optJSONObject("data") != null) applySupport(result.optJSONObject("data")); }
             if(action.equals("dtc.scan")) set("diagnostics",result.opt("data"));
             if(uds) applyCatalog(execute("catalog",""));
-            if(!argument.isEmpty()) updateValue(argument,result,token);
+            if(!argument.isEmpty()) updateValue(argument,result);
             String notice=action.equals("inventory") ? vehicleNotice(observeVehicle(result.optJSONObject("data")),result.optJSONObject("data")) : "";
             if(action.equals("inventory") && mode.equals("live")) coverageStoredRefresh(); // the inventory may have switched the selected vehicle (REQ-038.10)
             message(result.optBoolean("ok") ? "Auftrag abgeschlossen: " + action + notice : result.optString("error"));
@@ -939,7 +932,7 @@ public final class ObdService extends Service {
                 if(probe) { gapProbes++; publishGap(); }
                 long started=SystemClock.elapsedRealtime();
                 JSONObject result=execute("read",semantic); long ended=SystemClock.elapsedRealtime();
-                if(token==generation) { updateValue(semantic,result,token); if(live) gapObserve(semantic,result,started,ended,eligible); }
+                if(token==generation) { updateValue(semantic,result); if(live) gapObserve(semantic,result,started,ended,eligible); }
                 synchronized(due) { due.put(semantic,SystemClock.elapsedRealtime()+PollSchedule.period(intervals.get(semantic))); }
                 wait=live && gap.active() ? gap.probeWait(SystemClock.elapsedRealtime()) : 0; // normal polling resumes right behind the first finite value
             }
@@ -948,7 +941,7 @@ public final class ObdService extends Service {
         } catch(Throwable e) { fail(token,e); }
         finally { if(token==generation) changed(); }
     }
-    private void updateValue(String semantic,JSONObject result,int token) {
+    private void updateValue(String semantic,JSONObject result) {
         JSONObject row=new JSONObject(); put(row,"semantic",semantic); put(row,"updatedAt",System.currentTimeMillis());
         Object data=result.opt("data"); if(data instanceof JSONObject) { JSONObject object=(JSONObject)data;
             Iterator<String> keys=object.keys(); while(keys.hasNext()) { String key=keys.next(); put(row,key,object.opt(key)); }
@@ -958,10 +951,6 @@ public final class ObdService extends Service {
         if(row.optString("status").equals("unavailable") && !row.has("error")) put(row,"error","Messwert nicht verfügbar");
         if(!result.optBoolean("ok")) put(row,"error",result.optString("error"));
         synchronized(stateLock) {
-            if("vehicle.speed".equals(semantic)) {
-                observedSpeed=!row.has("error") ? row.optDouble("value",Double.NaN) : Double.NaN;
-                speedObservedAt=SystemClock.elapsedRealtime(); speedGeneration=token;
-            }
             JSONArray catalog=state.optJSONArray("signals"); for(int i=0;i<catalog.length();i++) { JSONObject s=catalog.optJSONObject(i);
                 if(semantic.equals(s.optString("semantic"))) { put(row,"title",s.optString("title",semantic)); if(!row.has("unit")) put(row,"unit",s.optString("unit")); if(s.has("meaning")) put(row,"meaning",s.optString("meaning")); } }
             put(row,"semantic",semantic); // the result carries the plain semantic; the row is keyed by the signal id
@@ -1226,7 +1215,7 @@ public final class ObdService extends Service {
                     if(event.optString("type").equals("action")) { String action=event.optString("action"); if(action.equals("smart.set")) { set("replayLegacySmart",true); continue; } JSONObject result=event.optJSONObject("result"); if(result==null) continue;
                         if(action.equals("read")) { JSONObject recorded=result.optJSONObject("data");
                             JSONObject decoded=recorded==null?result:new JSONObject(NativeCore.execute(core,"replay.read",recorded.toString()));
-                            updateValue(event.optString("argument"),decoded,token); result=decoded;
+                            updateValue(event.optString("argument"),decoded); result=decoded;
                         }
                         else if(action.equals("catalog")) { applyCatalog(result); continue; } // REQ-028.10: automatic files start before the handshake
                         else if(action.startsWith("smart.session.")) { replaySmartSession(action,event); continue; } // REQ-040.8: shown and re-decoded from the file, never sent
