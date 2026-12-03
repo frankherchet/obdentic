@@ -57,11 +57,13 @@ final class AgentAuditAcceptance {
     }
 
     private void all() throws Exception {
-        String previous = AgentAuditStorage.folder(target);
+        String previous = AgentAuditStorage.folder(target), previousExport = RecordingExporter.folder(target);
+        RecordingExporter.setFolder(target, "");
         AgentAuditStorage.allowTestProvider(authority);
         tree = DocumentsContract.buildTreeDocumentUri(authority, AuditTestProvider.ROOT_ID);
         try {
             selection();
+            exportFallback();
             fresh();
             sessionAndRequest();
             fresh(); turnCorrelation();
@@ -73,6 +75,7 @@ final class AgentAuditAcceptance {
             fresh(); secrets();
             fresh(); exportPreview();
             fresh(); retentionAndOutsideChanges();
+            fresh(); legacyCatalogBaseline();
             fresh(); interruptedAppendRecovery();
             fresh(); confirmedFolderRecovery();
             fresh(); storage();
@@ -83,12 +86,13 @@ final class AgentAuditAcceptance {
             try { clear(); } catch (Exception ignored) { /* best effort */ }
             AgentAuditStorage.allowTestProvider("");
             target.getSharedPreferences("agent-audit", 0).edit().putString("folder", previous).commit();
+            RecordingExporter.setFolder(target, previousExport);
         }
     }
 
     // ------------------------------------------------------------------------------------------------ checks
 
-    /** REQ-045.23, .28: only an explicitly selected, local, granted tree is used; nothing falls back. */
+    /** REQ-045.23, .28: only a local, granted tree is used. */
     private void selection() throws Exception {
         target.getSharedPreferences("agent-audit", 0).edit().remove("folder").commit();
         require(refused(() -> AgentAuditSession.begin(target, metadata())) != null, "REQ-045.28 no folder selected: no session");
@@ -99,6 +103,17 @@ final class AgentAuditAcceptance {
         require(tree.toString().equals(AgentAuditStorage.folder(target)), "REQ-045.23 the user-selected tree is stored");
         resolver.releasePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         require(refused(() -> AgentAuditSession.begin(target, metadata())) != null, "REQ-045.28 a revoked grant stops the session");
+        grant();
+    }
+
+    private void exportFallback() throws Exception {
+        fresh();
+        target.getSharedPreferences("agent-audit", 0).edit().remove("folder").commit();
+        RecordingExporter.setFolder(target, tree.toString());
+        AgentAuditSession session = AgentAuditSession.begin(target, metadata());
+        require(exists(sessionFile(session.sessionId())), "#410 audit falls back to the export folder");
+        session.finish("success");
+        RecordingExporter.setFolder(target, "");
         grant();
     }
 
@@ -393,15 +408,26 @@ final class AgentAuditAcceptance {
         }
     }
 
-    /** REQ-045.26 and .30: retention and appends fail closed on every detectable outside change. */
+    /** REQ-045.26 and .30: retention and appends fail closed on outside audit changes. */
     private void retentionAndOutsideChanges() throws Exception {
         Uri complete = oldAudit(true), incomplete = oldAudit(false);
         AgentAuditCatalog.remember(target, tree);
         long old = 31L * 86400000L;
-        Uri intruder = create("intruder.txt");
+        Uri recording = create("20261203-071316-951-live-auto.jsonl");
+        resetCatalogMemory();
+        AgentAuditSession.expire(target, old);
+        require(!exists(complete) && exists(incomplete) && exists(recording), "#410 non-audit recording does not block retention");
+        complete = oldAudit(true);
+        AgentAuditCatalog.remember(target, tree);
+        Uri intruder = create("obdentic-agent-intruder.jsonl");
         resetCatalogMemory();
         expectNoDeletion(old, complete, "REQ-045.26 an unknown file");
         delete(intruder);
+        AgentAuditCatalog.remember(target, tree);
+        Uri exportedAudit = create("obdentic-export-intruder.jsonl");
+        resetCatalogMemory();
+        expectNoDeletion(old, complete, "#410 outside audit export is detected");
+        delete(exportedAudit);
         AgentAuditCatalog.remember(target, tree);
         try (OutputStream out = resolver.openOutputStream(incomplete, "wa")) { out.write('x'); }
         resetCatalogMemory();
@@ -417,14 +443,42 @@ final class AgentAuditAcceptance {
         AgentAuditSession.expire(target, 10L * 86400000L);
         require(exists(incomplete), "REQ-045.26 nothing expires before 30 days");
         AgentAuditSession s = begin();
-        Uri outsider = create("outsider.txt");
+        Uri log = create("external.log");
         resetCatalogMemory();
-        require(refused(() -> s.disclosure(true)) != null && s.failed(), "REQ-045.30 an outside change stops every further append");
+        s.disclosure(true);
+        require(!s.failed(), "#410 non-audit file does not block appends");
+        s.finish("success");
+        AgentAuditSession protectedSession = begin();
+        Uri outsider = create("obdentic-agent-outsider.jsonl");
+        resetCatalogMemory();
+        require(refused(() -> protectedSession.disclosure(true)) != null && protectedSession.failed(), "REQ-045.30 an outside audit change stops every further append");
         delete(outsider);
         AgentAuditCatalog.remember(target, tree);
         AgentAuditSession running = begin();
         require(AgentAuditSession.storageWarning(target) == false, "REQ-045.28 a valid destination needs no warning");
         running.finish("success");
+    }
+
+    private void legacyCatalogBaseline() throws Exception {
+        oldAudit(true);
+        android.content.SharedPreferences prefs = target.getSharedPreferences("agent-audit-catalog", Context.MODE_PRIVATE);
+        String key = tree.toString(), previous = prefs.getString(key, null);
+        try {
+            JSONObject legacy = new JSONObject(previous);
+            legacy.put("20261203-071316-951-live-auto.jsonl",
+                new JSONObject().put("id", "old-recording").put("size", 42).put("modified", 123));
+            require(prefs.edit().putString(key, legacy.toString()).commit(), "#410 legacy baseline saved");
+            resetCatalogMemory();
+            AgentAuditSession session = begin();
+            session.disclosure(true);
+            session.finish("success");
+            require(!session.failed(), "#410 legacy non-audit baseline entry does not block a completed session");
+        } finally {
+            android.content.SharedPreferences.Editor restore = prefs.edit();
+            if (previous == null) restore.remove(key); else restore.putString(key, previous);
+            restore.commit();
+            resetCatalogMemory();
+        }
     }
 
     /** REQ-045.26/.30: a crash or sync error after the write must not permanently block the folder. */
@@ -463,7 +517,7 @@ final class AgentAuditAcceptance {
     private void confirmedFolderRecovery() throws Exception {
         Uri complete = oldAudit(true);
         AgentAuditCatalog.remember(target, tree);
-        Uri foreign = create("foreign.txt");
+        Uri foreign = create("obdentic-agent-foreign.jsonl");
         resetCatalogMemory();
         require(refused(() -> AgentAuditSession.begin(target, metadata())) != null, "REQ-045.26 outside change blocks work before confirmation");
         java.lang.reflect.Method adopt;

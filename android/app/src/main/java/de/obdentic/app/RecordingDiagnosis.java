@@ -6,7 +6,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Executors;
@@ -17,6 +16,7 @@ import org.json.JSONObject;
 
 /** A bounded diagnosis of either a fixed replay or an existing live session. */
 public final class RecordingDiagnosis {
+    /** The fixed task sent to the model; the user starts it with one tap (#410). */
     public static final String QUESTION = "Prüfe mein Auto";
     private static final String TOOL = "recording_inspect";
     private static final int REQUESTS = 4, PROPOSALS = 12, BYTES = 128 * 1024;
@@ -27,8 +27,6 @@ public final class RecordingDiagnosis {
 
     public interface View {
         void progress(String text);
-        boolean approve(String exactRequest) throws InterruptedException;
-        Set<Integer> reduce(JSONArray evidence) throws InterruptedException;
         void finished(String status, String finding, JSONArray evidence);
     }
 
@@ -54,7 +52,6 @@ public final class RecordingDiagnosis {
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private volatile long deadline = Long.MAX_VALUE;
     private volatile Thread worker;
-    private boolean waitingForInput; // guarded by this
     private RecordingDiagnosisFacts facts;
     private String finding = "";
 
@@ -80,8 +77,9 @@ public final class RecordingDiagnosis {
         return diagnosis;
     }
 
-    public synchronized boolean start(String question) {
-        if (!QUESTION.equals(question) || worker != null) return false;
+    /** Starting is the user's consent to send the diagnostic facts to ChatGPT (#410); the audit records it. */
+    public synchronized boolean start() {
+        if (worker != null) return false;
         worker = new Thread(this::run, "recording-diagnosis");
         worker.start();
         return true;
@@ -94,26 +92,11 @@ public final class RecordingDiagnosis {
             if (live != null) live.stop();
             Thread running = worker;
             synchronized (this) {
-                if (running != null && running != Thread.currentThread() && (live == null || waitingForInput))
+                if (running != null && running != Thread.currentThread() && live == null)
                     running.interrupt();
             }
             model.cancel();
             if (live != null && notified.compareAndSet(false, true)) view.finished(status, "", new JSONArray());
-        }
-    }
-
-    @FunctionalInterface
-    private interface UserInput<T> { T await() throws InterruptedException; }
-
-    private <T> T input(UserInput<T> action) throws InterruptedException {
-        if (live == null) return action.await();
-        synchronized (this) { check(); waitingForInput = true; }
-        try { return action.await(); }
-        finally {
-            synchronized (this) {
-                waitingForInput = false;
-                Thread.interrupted(); // Never carry a consent cancellation into an audit write.
-            }
         }
     }
 
@@ -229,41 +212,20 @@ public final class RecordingDiagnosis {
 
     private String diagnose(AgentAuditSession audit, JSONObject raw, JSONObject reference) throws IOException, JSONException, InterruptedException {
         boolean hasFacts = false;
-        JSONObject sharing = live == null ? facts.wire : liveFacts.wire(null);
+        JSONObject sharing = live == null ? facts.wire : liveFacts.wire();
         int proposals = 0;
         boolean disclosed = false;
         for (int attempt = 1; attempt <= REQUESTS; attempt++) {
             check();
-            Set<Integer> selected = null;
-            JSONObject request;
-            for (;;) {
-                if (live != null) sharing = liveFacts.wire(selected);
-                request = request(hasFacts, sharing);
-                while (size(request) > requestBytes) {
-                    view.progress("Anfrage zu groß · Belege auswählen (max. 128 KiB) …");
-                    if (!hasFacts) return "size_limit";
-                    selected = input(() -> view.reduce(live == null ? facts.evidence : liveFacts.evidence));
-                    check();
-                    if (selected == null) return "size_limit";
-                    sharing = live == null ? facts.subset(selected) : liveFacts.wire(selected);
-                    request = request(true, sharing);
-                }
-                if (cloud) {
-                    String preview = request.toString();
-                    boolean approved = input(() -> view.approve(preview));
-                    check();
-                    audit.disclosure(approved);
-                    if (!approved) return "disclosure_denied";
-                } else if (!disclosed) {
-                    audit.disclosure(true);
-                    disclosed = true;
-                }
-                check();
-                view.progress("Modellantwort · Anfrage " + attempt + " von " + REQUESTS + " …");
-                check();
-                if (live == null || !hasFacts || request.toString().equals(request(true, liveFacts.wire(selected)).toString())) break;
+            if (live != null) sharing = liveFacts.wire();
+            JSONObject request = request(hasFacts, sharing);
+            if (size(request) > requestBytes) return "size_limit";
+            if (!disclosed) { // #410: the start tap is the consent; recorded once per diagnosis
+                audit.disclosure(true);
+                disclosed = true;
             }
-            final Set<Integer> approvedSelection = selected;
+            check();
+            view.progress("Modellantwort · Anfrage " + attempt + " von " + REQUESTS + " …");
             final String approvedRequest = request.toString();
             final boolean approvedHasFacts = hasFacts;
             if (attempt == 1 && live == null) {
@@ -279,7 +241,7 @@ public final class RecordingDiagnosis {
                         check();
                         model.stream(json, deadline, () -> {
                             check();
-                            if (live != null && !liveRequestStillCurrent(approvedRequest, approvedHasFacts, approvedSelection))
+                            if (live != null && !liveRequestStillCurrent(approvedRequest, approvedHasFacts))
                                 throw failure("evidence_changed");
                         }, sent, event -> {
                             try {
@@ -355,7 +317,7 @@ public final class RecordingDiagnosis {
                         JSONObject interrupted = result[0].local.optJSONObject("interrupted");
                         if (interrupted != null) {
                             String status = interrupted.optString("status");
-                            if (!java.util.Arrays.asList("cancelled", "timeout", "stationary_required", "session_changed", "capture_unavailable", "busy").contains(status))
+                            if (!java.util.Arrays.asList("cancelled", "timeout", "session_changed", "capture_unavailable", "busy").contains(status))
                                 status = "capture_unavailable";
                             throw failure(status);
                         }
@@ -406,9 +368,9 @@ public final class RecordingDiagnosis {
         return LIVE_READ_ARGS.matcher(args).matches();
     }
 
-    private boolean liveRequestStillCurrent(String approved, boolean hasFacts, Set<Integer> selected) {
+    private boolean liveRequestStillCurrent(String approved, boolean hasFacts) {
         try {
-            return approved.equals(request(hasFacts, liveFacts.wire(selected)).toString());
+            return approved.equals(request(hasFacts, liveFacts.wire()).toString());
         } catch (JSONException e) {
             return false;
         }

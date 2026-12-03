@@ -983,18 +983,19 @@ audit prefix. The generated data is synthetic; it is not adapter or vehicle evid
 
 ## Diagnose aus einer Aufnahme (REQ-050)
 
-Öffne unter **Aufnahmen** eine Datei als Replay, wähle **Diagnose mit ChatGPT**
-und tippe **Prüfe mein Auto**. Die Diagnose bleibt an diese Datei gebunden und
+Öffne unter **Aufnahmen** eine Datei als Replay und tippe **Diagnose mit ChatGPT**;
+die Diagnose startet sofort (#410). Sie bleibt an diese Datei gebunden und
 verbindet sich nicht mit dem Fahrzeug. Ohne berechtigtes ChatGPT-Konto, ohne
 passenden Knowledge-Stand oder ohne beschreibbaren Protokollordner startet
-keine Modellanfrage. Das lokale Replay bleibt ohne Konto und Internet nutzbar.
+keine Modellanfrage. Ohne eigenen Protokollordner schreibt die Diagnose ihr
+Protokoll (`obdentic-agent-*.jsonl`) in den Exportordner. Das lokale Replay bleibt ohne Konto und Internet nutzbar.
 
-Vor jeder Übertragung siehst du die vollständige Anfrage. ChatGPT erhält die
-feste Frage und ausgewählte strukturierte Fakten, keine vollständige Aufnahme,
+Der Start ist deine Zustimmung zur Übertragung; es gibt keine Vorschau pro Anfrage.
+Das Protokoll hält jede gesendete Anfrage genau fest. ChatGPT erhält die
+feste Aufgabe „Prüfe mein Auto“ und ausgewählte strukturierte Fakten, keine vollständige Aufnahme,
 Rohdaten, Fahrzeugkennungen oder Modelltexte aus vorherigen Antworten.
 Belegnummern werden nur auf dem Gerät zur Ereigniszeile der Aufnahme aufgelöst.
-Lehnst du ab, wird nichts Weiteres gesendet. Ist eine Anfrage größer als 128 KiB,
-kannst du weniger Belege wählen und erhältst eine neue Vorschau.
+Ist eine Anfrage größer als 128 KiB, endet die Diagnose, ohne sie zu senden.
 
 Der Lauf endet nach höchstens vier Modellanfragen, zwölf Werkzeugvorschlägen
 oder 60 Sekunden ab der ersten Anfrage. Du kannst vorher abbrechen. Bei
@@ -1005,17 +1006,14 @@ mit der synthetischen EGR/MAF-Aufnahme ohne Cloud- oder Fahrzeugzugriff.
 
 ## Diagnose in der Live-Verbindung (REQ-051)
 
-Öffne unter **Diagnose** die **Live-Diagnose** und tippe **Prüfe mein Auto**.
-Die bestehende Verbindung muss im Stand eine aktuelle Messung von 0 km/h
-liefern. Ohne gültigen Wert aus den letzten zehn Sekunden wird keine Diagnose
-gestartet; die App fragt die Geschwindigkeit dafür nicht extra ab. Bei Fahrt,
-veraltetem Wert oder Verbindungswechsel endet die Diagnose und startet nicht
-automatisch neu. Ein laufender Diagnoseauftrag oder eine Smart-Analyse wird
+Tippe unter **Diagnose** auf **Live-Diagnose starten**; die Diagnose startet
+sofort, im Stand wie während der Fahrt (#410). Bei einem Verbindungswechsel endet
+sie und startet nicht automatisch neu. Ein laufender Diagnoseauftrag oder eine Smart-Analyse wird
 nicht unterbrochen; versuche es danach erneut.
 
 Die App liest nur verfügbare Messwerte und Fehlercodes. Sie ändert keine
-Diagnosesitzung und löscht keine Fehler. Jede Modellanfrage braucht eine
-eigene Vorschau und Freigabe. Die Grenzen sind 60 Sekunden ab Diagnosestart,
+Diagnosesitzung und löscht keine Fehler. Der Start ist die Zustimmung zur
+Übertragung; es gibt keine Vorschau pro Anfrage. Die Grenzen sind 60 Sekunden ab Diagnosestart,
 vier Modellanfragen, zwölf Werkzeugvorschläge und 128 KiB pro Anfrage; wenn
 eine Grenze der Live-Verbindung früher greift, gilt diese. Ein Abbruch stoppt
 sofort weitere Anfragen; ein bereits begonnener Austausch darf noch innerhalb

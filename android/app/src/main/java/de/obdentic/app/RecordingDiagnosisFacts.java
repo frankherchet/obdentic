@@ -97,19 +97,6 @@ public final class RecordingDiagnosisFacts {
         return new RecordingDiagnosisFacts(new JSONObject().put("facts", facts), evidence);
     }
 
-    /** Explicitly retain only the selected evidence numbers, without renumbering. */
-    public JSONObject subset(Set<Integer> numbers) throws JSONException {
-        if (numbers == null) throw new IllegalArgumentException("numbers required");
-        JSONArray selected = new JSONArray(), facts = wire.getJSONArray("facts");
-        Set<Integer> remaining = new HashSet<>(numbers);
-        for (int i = 0; i < facts.length(); i++) {
-            JSONObject fact = facts.getJSONObject(i);
-            if (remaining.remove(fact.getInt("number"))) selected.put(copyFact(fact));
-        }
-        if (!remaining.isEmpty()) throw new IllegalArgumentException("unknown evidence number");
-        return new JSONObject().put("facts", selected);
-    }
-
     private static boolean hasLine(JSONObject location) {
         Object line = location.opt("event_line");
         return line instanceof Number && ((Number) line).longValue() > 0;

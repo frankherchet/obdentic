@@ -6,7 +6,7 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import java.io.IOException;
 
-/** User-selected shared internal storage for agent audits; never falls back to another directory. */
+/** Local shared internal storage for agent audits: the user's chosen folder, else the recording export folder (#410). */
 public final class AgentAuditStorage {
     private static final String PREFS = "agent-audit", FOLDER = "folder";
     private static final String INTERNAL_PROVIDER = "com.android.externalstorage.documents";
@@ -18,6 +18,12 @@ public final class AgentAuditStorage {
 
     public static String folder(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(FOLDER, "");
+    }
+
+    /** The folder audits go to: the chosen audit folder, else the export folder; "" when neither is set. */
+    public static String effectiveFolder(Context context) {
+        String saved = folder(context);
+        return saved.isEmpty() ? RecordingExporter.folder(context) : saved;
     }
 
     /** Only the primary internal-storage tree is supported, not removable storage or cloud providers. */
@@ -39,8 +45,8 @@ public final class AgentAuditStorage {
 
     /** Restore the chosen grant before every use; permission loss is a hard failure. */
     public static Uri selected(Context context) throws IOException {
-        String saved = folder(context);
-        if (saved.isEmpty()) throw new IOException("Kein Protokollordner gewählt");
+        String saved = effectiveFolder(context);
+        if (saved.isEmpty()) throw new IOException("Kein Protokoll- oder Exportordner gewählt");
         Uri tree = Uri.parse(saved);
         if (!isLocalTree(tree)) throw new IOException("Protokollordner ist nicht lokal");
         requireGrant(context, tree);

@@ -1,7 +1,6 @@
 package de.obdentic.app;
 
 import java.util.HashMap;
-import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -120,17 +119,15 @@ final class LiveDiagnosisFacts {
         observedAt.add(android.os.SystemClock.elapsedRealtime());
         evidence.put(new JSONObject(fact.toString()).put("capture", reference));
     }
-    JSONObject wire(Set<Integer> selected) throws JSONException {
+    JSONObject wire() throws JSONException {
         JSONArray chosen = new JSONArray();
         long now = android.os.SystemClock.elapsedRealtime();
         for (int i = 0; i < facts.length(); i++) {
             JSONObject fact = facts.getJSONObject(i);
-            if (selected == null || selected.contains(fact.getInt("number"))) {
-                if ("fresh".equals(fact.optString("freshness")) && now - observedAt.get(i) >= 10_000) {
-                    fact = new JSONObject(fact.toString()).put("freshness", "stale");
-                }
-                chosen.put(fact);
+            if ("fresh".equals(fact.optString("freshness")) && now - observedAt.get(i) >= 10_000) {
+                fact = new JSONObject(fact.toString()).put("freshness", "stale");
             }
+            chosen.put(fact);
         }
         return new JSONObject().put("facts", chosen).put("signals", signals).put("outcomes", outcomes).put("vehicle", vehicle);
     }

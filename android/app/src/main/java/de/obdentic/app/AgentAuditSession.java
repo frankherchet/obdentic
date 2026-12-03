@@ -32,6 +32,8 @@ public final class AgentAuditSession {
     }
     public boolean failed() { synchronized (LOCK) { return failed; } }
     private static final String PREFIX = "obdentic-agent-", MIME = "application/x-ndjson";
+    /** A file name the audit owns (sessions and their in-app export copies); other files in a shared folder (exported recordings, logs) are not audit content. */
+    static boolean auditFile(String name) { return (name.startsWith(PREFIX) || name.startsWith("obdentic-export-")) && name.endsWith(".jsonl"); }
     public static final String MIME_TYPE = "application/x-ndjson";
     private static final Object LOCK = new Object();
     public interface Sync { void sync(java.io.FileDescriptor fd) throws IOException; }

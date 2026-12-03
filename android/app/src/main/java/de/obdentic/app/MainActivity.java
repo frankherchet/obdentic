@@ -280,9 +280,9 @@ public class MainActivity extends Activity {
         if(s.phase==ChatGptAccount.Phase.WAITING)addButton(c,"Anmeldung abbrechen",()->{account.cancel();structure="";refresh();});
         if(connected)accountButton(c,"Trennen …","Trenne …",s.phase==ChatGptAccount.Phase.DISCONNECTING,s.phase==ChatGptAccount.Phase.IDLE,this::confirmDisconnect);
         LinearLayout audit=card();note(audit,"AGENTENPROTOKOLL",ACCENT);
-        String folder=AgentAuditStorage.folder(this);
-        smallNote(audit,folder.isEmpty()?"Noch kein Protokollordner gewählt":"Protokollordner: "+folderName(folder),MUTED);
-        try{if(!folder.isEmpty()&&AgentAuditSession.storageWarning(this))smallNote(audit,"Warnung: der Protokollspeicher ist zu mehr als 80 % belegt",0xffffca75);}catch(java.io.IOException ignored){/* an unreadable folder is reported when work starts */}
+        String folder=AgentAuditStorage.folder(this),effective=AgentAuditStorage.effectiveFolder(this);
+        smallNote(audit,effective.isEmpty()?"Noch kein Ordner gewählt · ohne eigenen Protokollordner schreibt die Diagnose in den Exportordner":folder.isEmpty()?"Protokolle im Exportordner: "+folderName(effective):"Protokollordner: "+folderName(folder),MUTED);
+        try{if(!effective.isEmpty()&&AgentAuditSession.storageWarning(this))smallNote(audit,"Warnung: der Protokollspeicher ist zu mehr als 80 % belegt",0xffffca75);}catch(java.io.IOException ignored){/* an unreadable folder is reported when work starts */}
         addButton(audit,"Protokollordner auswählen",this::chooseAuditFolder);
     }
     private void chooseAuditFolder(){
@@ -776,8 +776,8 @@ public class MainActivity extends Activity {
         if(inventoryShown)showInventory(vehicle);
         if("live".equals(state.optString("mode"))&&"ready".equals(state.optString("phase"))){
             LinearLayout assistant=card();note(assistant,"LIVE-DIAGNOSE MIT CHATGPT",ACCENT);
-            smallNote(assistant,"Nur im Stand bei aktuell gemessenen 0 km/h. Liest vorhandene Signale und Fehlercodes, ändert nichts.",MUTED);
-            addButton(assistant,"Live-Diagnose öffnen",()->act(this::openLiveDiagnosis));
+            smallNote(assistant,"Startet sofort, auch während der Fahrt. Liest vorhandene Signale und Fehlercodes, ändert nichts; die gelesenen Fakten gehen an ChatGPT.",MUTED);
+            addButton(assistant,"Live-Diagnose starten",()->act(this::openLiveDiagnosis));
         }
         boolean extended=udsActive(state);
         if(extended)udsSessionCard(); // the way back to the standard session stays reachable without opening the checks

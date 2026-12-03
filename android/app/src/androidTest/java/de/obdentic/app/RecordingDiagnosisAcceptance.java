@@ -6,7 +6,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -38,15 +37,11 @@ final class RecordingDiagnosisAcceptance {
 
     private static final class Result implements RecordingDiagnosis.View {
         final CountDownLatch finished = new CountDownLatch(1);
-        final ArrayList<String> previews = new ArrayList<>(), progress = new ArrayList<>();
-        final int approved;
-        Set<Integer> reduced;
+        final ArrayList<String> progress = new ArrayList<>();
         String status, finding;
         JSONArray evidence;
-        Result(int approved) { this.approved = approved; }
+        Result(int ignored) {}
         @Override public void progress(String text) { progress.add(text); }
-        @Override public boolean approve(String request) { previews.add(request); return previews.size() <= approved; }
-        @Override public Set<Integer> reduce(JSONArray items) { return reduced; }
         @Override public void finished(String status, String finding, JSONArray evidence) {
             this.status = status; this.finding = finding; this.evidence = evidence; finished.countDown();
         }
@@ -106,10 +101,9 @@ final class RecordingDiagnosisAcceptance {
         });
         Result replay = new Result(0);
         RecordingDiagnosis run = new RecordingDiagnosis(context, source, offline, false, replay);
-        require(!run.start("Andere Frage"), "REQ-050.1 arbitrary questions cannot start diagnosis");
-        require(run.start(RecordingDiagnosis.QUESTION), "fixed question starts diagnosis");
+        require(run.start(), "#410 diagnosis starts without a typed question");
         replay.expect("completed");
-        require(offline.requests.size() == 2 && replay.previews.isEmpty() && replay.finding.contains("EGR-Position unbekannt"), "offline result and explicit unknown");
+        require(offline.requests.size() == 2 && replay.finding.contains("EGR-Position unbekannt"), "offline result and explicit unknown");
         List<String> lines = Files.readAllLines(source.toPath(), StandardCharsets.UTF_8);
         for (int i = 0; i < replay.evidence.length(); i++) {
             JSONObject evidence = replay.evidence.getJSONObject(i);
@@ -118,6 +112,7 @@ final class RecordingDiagnosisAcceptance {
         }
 
         JSONArray transcript = audit.read("completed");
+        assertDisclosure(transcript, offline.requests.size());
         ArrayList<String> auditedRequests = new ArrayList<>();
         JSONObject sourceReference = null;
         int dispatched = 0;
@@ -142,15 +137,6 @@ final class RecordingDiagnosisAcceptance {
                 && location.get("recorded_at").equals(event.get("at")), "audit numbers resolve to exact event lines");
         }
 
-        // REQ-050.2/.7: initial denial and renewed denial dispatch no unapproved request.
-        Model denied = new Model(RecordingDiagnosisAcceptance::tool);
-        Result noConsent = execute(context, source, denied, true, new Result(0));
-        noConsent.expect("disclosure_denied");
-        require(denied.requests.isEmpty() && noConsent.previews.size() == 1, "initial denial sends nothing");
-        Result renewed = execute(context, source, denied, true, new Result(1));
-        renewed.expect("disclosure_denied");
-        require(renewed.previews.size() == 2 && denied.requests.equals(renewed.previews.subList(0, 1))
-            && requestFacts(renewed.previews.get(1)).length() > 0, "first preview equals sent payload, new facts are held until approval");
         Model account = new Model(RecordingDiagnosisAcceptance::tool); account.eligible = false;
         execute(context, source, account, true, new Result(1)).expect("account_unavailable");
         require(account.requests.isEmpty(), "ineligible account sends nothing");
@@ -197,7 +183,7 @@ final class RecordingDiagnosisAcceptance {
             });
             Result interrupted = new Result(0);
             RecordingDiagnosis pending = new RecordingDiagnosis(context, source, stalled, false, interrupted, time ? 1500 : 60000, 128 * 1024);
-            pending.start(RecordingDiagnosis.QUESTION);
+            pending.start();
             require(stalled.sent.await(5, TimeUnit.SECONDS), "test reached in-flight response");
             if (!time) pending.cancel();
             String reason = time ? "timeout" : "cancelled";
@@ -230,20 +216,33 @@ final class RecordingDiagnosisAcceptance {
             require(retained, "REQ-050.10 partial provider evidence preserved in the offline audit");
         }
 
-        // REQ-050.12: a reduced request is approved anew; never dispatch the too-large payload.
-        Model smaller = new Model(RecordingDiagnosisAcceptance::tool);
-        Result reduced = new Result(1); reduced.reduced = Set.of();
-        int first = denied.requests.get(0).getBytes(StandardCharsets.UTF_8).length;
-        RecordingDiagnosis reduction = new RecordingDiagnosis(context, source, smaller, true, reduced, 60000, first + 100);
-        reduction.start(RecordingDiagnosis.QUESTION);
-        reduced.expect("disclosure_denied");
-        require(reduced.progress.stream().anyMatch(s -> s.contains("zu groß")) && smaller.requests.size() == 1
-            && requestFacts(reduced.previews.get(1)).length() == 0, "only the explicitly reduced payload is previewed before renewed consent");
+        Model oversized = new Model(RecordingDiagnosisAcceptance::tool);
+        Result limited = new Result(0);
+        new RecordingDiagnosis(context, source, oversized, true, limited, 60000, 128).start();
+        limited.expect("size_limit");
+        require(oversized.requests.isEmpty(), "#410 oversized recording request dispatches nothing");
     }
 
     private static Result execute(Context context, File source, Model model, boolean cloud, Result result) {
-        new RecordingDiagnosis(context, source, model, cloud, result).start(RecordingDiagnosis.QUESTION);
+        new RecordingDiagnosis(context, source, model, cloud, result).start();
         return result;
+    }
+
+    static void assertDisclosure(JSONArray transcript, int requests) throws Exception {
+        int disclosure = 0, dispatched = 0, firstRequest = transcript.length(), disclosureIndex = -1;
+        for (int i = 0; i < transcript.length(); i++) {
+            JSONObject row = transcript.getJSONObject(i);
+            String type = row.optString("type");
+            if ("disclosure".equals(type)) {
+                disclosure++;
+                disclosureIndex = i;
+                require(row.getJSONObject("data").optBoolean("approved"), "#410 disclosure is approved");
+            }
+            if ("request_intent".equals(type)) firstRequest = Math.min(firstRequest, i);
+            if ("request_dispatched".equals(type)) dispatched++;
+        }
+        require(disclosure == 1 && disclosureIndex < firstRequest && dispatched == requests && requests > 0,
+            "#410 one approved disclosure precedes every audited dispatched request");
     }
 
     private static void tool(String body, int index, Consumer<JSONObject> events) throws Exception {

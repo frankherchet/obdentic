@@ -9,7 +9,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -41,22 +40,12 @@ final class LiveDiagnosisAcceptance {
     }
 
     private static final class Result implements RecordingDiagnosis.View {
-        final CountDownLatch finished = new CountDownLatch(1), previewed = new CountDownLatch(1);
-        final CountDownLatch holdPreview;
-        final List<String> previews = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch finished = new CountDownLatch(1);
         final List<String> progress = Collections.synchronizedList(new ArrayList<>());
         String outcome, finding;
         JSONArray evidence;
-        Result() { this(false); }
-        Result(boolean hold) { holdPreview = hold ? new CountDownLatch(1) : null; }
+        Result() {}
         @Override public void progress(String text) { progress.add(text); }
-        @Override public boolean approve(String exact) throws InterruptedException {
-            previews.add(exact);
-            previewed.countDown();
-            if (holdPreview != null) holdPreview.await();
-            return true;
-        }
-        @Override public Set<Integer> reduce(JSONArray evidence) { return null; }
         @Override public void finished(String outcome, String finding, JSONArray evidence) {
             this.outcome = outcome; this.finding = finding; this.evidence = evidence;
             finished.countDown();
@@ -79,9 +68,7 @@ final class LiveDiagnosisAcceptance {
             service.permissionOverride = service.bluetoothOverride = true;
             service.vehicles = new VehicleStore(new File(context.getCacheDir(), "live-diagnosis-" + System.nanoTime() + ".json"));
             service.setAutoRecord(true);
-            SharedFixtureLink link = connect(inst, service, (Integer) null);
-            gates(context, service, link);
-            await(() -> service.liveDiagnosisSource().gate() == null, "stationary sample");
+            SharedFixtureLink link = connect(inst, service, 22);
             ui(inst, link);
             normal(context, service, link, audit);
             rejectsAmbiguousArguments(context, service, link);
@@ -107,11 +94,11 @@ final class LiveDiagnosisAcceptance {
         service.connect("AA:BB:CC:00:00:28");
         await(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"), "session ready");
         service.setSignals(new JSONArray().put("vehicle.speed"));
-        if (speed != null && speed == 0) await(() -> service.liveDiagnosisSource().gate() == null, "zero speed");
+        await(() -> service.liveDiagnosisSource().gate() == null, "session available");
         return link;
     }
 
-    // REQ-051.1/.4: no prompt for unknown speed; measured zero exposes the actual typed live composer.
+    // #410: opening the live dialog starts without a typed question.
     private static void ui(Instrumentation inst, SharedFixtureLink link) throws Exception {
         inst.runOnMainSync(() -> {
             MainActivity activity = MainActivity.resumed;
@@ -119,7 +106,7 @@ final class LiveDiagnosisAcceptance {
             android.view.View root = activity.getWindow().getDecorView();
             android.view.View tab = findText(root, "Diagnose", true);
             require(tab != null && tab.performClick(), "open Diagnose tab");
-            android.view.View launch = findText(root, "Live-Diagnose öffnen", true);
+            android.view.View launch = findText(root, "Live-Diagnose starten", true);
             require(launch != null && launch.performClick(), "open live diagnosis");
         });
         java.lang.reflect.Field composer = MainActivity.class.getDeclaredField("recordingDiagnosis");
@@ -139,18 +126,26 @@ final class LiveDiagnosisAcceptance {
             return displayed.get() != null;
         }, "live dialog with source label");
         android.app.AlertDialog dialog = displayed.get();
-        inst.runOnMainSync(() -> require(findText(dialog.getWindow().getDecorView(), RecordingDiagnosis.QUESTION, false) != null, "typed question shown"));
-        link.speed = 22;
         await(() -> {
-            java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean();
-            inst.runOnMainSync(() -> stopped.set(findText(dialog.getWindow().getDecorView(),
-                "Diagnose gestoppt · aktuelle Messung von 0 km/h erforderlich", false) != null
-                && dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).getVisibility() == android.view.View.GONE));
-            return stopped.get();
-        }, "composer stopped when moving and offers no start prompt");
-        inst.runOnMainSync(() -> dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick());
-        link.speed = 0;
-        await(() -> ObdService.current.liveDiagnosisSource().gate() == null, "stationary after composer stop");
+            java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean();
+            inst.runOnMainSync(() -> {
+                android.view.View root = dialog.getWindow().getDecorView();
+                require(!hasEditText(root), "#410 live dialog has no text input");
+                started.set(findText(root, "Schreibgeschützt. Die gelesenen Fakten gehen an ChatGPT.", false) == null);
+            });
+            return started.get();
+        }, "#410 opening live dialog starts diagnosis");
+        inst.runOnMainSync(dialog::dismiss);
+        await(() -> ObdService.current.liveDiagnosisSource().gate() == null, "dialog cancellation releases live source");
+    }
+
+    private static boolean hasEditText(android.view.View view) {
+        if (view instanceof android.widget.EditText) return true;
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) if (hasEditText(group.getChildAt(i))) return true;
+        }
+        return false;
     }
 
     private static android.view.View findText(android.view.View view, String text, boolean clickable) {
@@ -169,31 +164,6 @@ final class LiveDiagnosisAcceptance {
         return null;
     }
 
-    // REQ-051.4: missing speed denies diagnosis; movement during consent sends nothing and never resumes.
-    private static void gates(Context context, ObdService service, SharedFixtureLink link) throws Exception {
-        require("stationary_required".equals(service.liveDiagnosisSource().gate()), "unknown speed is not stationary");
-        link.speed = 0;
-        await(() -> service.liveDiagnosisSource().gate() == null, "initial speed observation");
-        Result view = new Result(true);
-        Model model = never();
-        start(context, service, model, view, true, DEFAULT_MS, DEFAULT_BYTES);
-        require(view.previewed.await(5, TimeUnit.SECONDS), "initial cloud preview");
-        link.speed = 16;
-        try { view.expect("stationary_required"); }
-        finally { view.holdPreview.countDown(); }
-        require(model.requests.isEmpty(), "no model send after motion");
-        link.speed = 0;
-        await(() -> service.liveDiagnosisSource().gate() == null, "speed recovered after refusal");
-        service.setSignals(new JSONArray());
-        await(() -> "stationary_required".equals(service.liveDiagnosisSource().gate()), "zero observation becomes stale");
-        int samples = count(link, "010D");
-        Result stale = new Result();
-        start(context, service, never(), stale, true, DEFAULT_MS, DEFAULT_BYTES);
-        stale.expect("stationary_required");
-        require(count(link, "010D") == samples, "diagnosis does not probe for a fresh speed sample");
-        service.setSignals(new JSONArray().put("vehicle.speed"));
-        await(() -> service.liveDiagnosisSource().gate() == null, "normal polling restores a fresh sample");
-    }
 
     // REQ-051.1/.2/.6: list, read one supported signal, preserve an unavailable result, cite actual local capture.
     private static void normal(Context context, ObdService service, SharedFixtureLink link,
@@ -219,9 +189,9 @@ final class LiveDiagnosisAcceptance {
         view.expect("completed");
         require(count(link, "0110") == before + 1, "only one MAF read, no forced EGR read");
         require(view.finding.contains("Ursache unbekannt") && view.finding.contains("EGR nicht belegt"), "uncertainty and missing evidence visible");
-        require(view.previews.equals(model.requests) && model.requests.size() == 3, "every exact dispatched payload approved");
+        require(model.requests.size() == 3, "#410 diagnosis completes with nonzero simulated speed");
         JSONArray transcript = audit.read("completed");
-        require(events(transcript, "request_dispatched").size() == 3, "every actual send audited");
+        RecordingDiagnosisAcceptance.assertDisclosure(transcript, model.requests.size());
         require(transcript.toString().contains("unknown_signal"), "typed missing signal remains in local audit");
         require(view.evidence.length() > 0 && !view.progress.isEmpty(), "live evidence and progress exposed");
         for (int i = 0; i < view.evidence.length(); i++) {
@@ -263,7 +233,7 @@ final class LiveDiagnosisAcceptance {
         Result size = new Result();
         start(context, service, small, size, true, DEFAULT_MS, 128);
         size.expect("size_limit");
-        require(small.requests.isEmpty() && size.previews.isEmpty(), "over-budget request neither sent nor previewed");
+        require(small.requests.isEmpty(), "#410 over-budget request is never dispatched");
         Model repeated = new Model((request, attempt, events) -> complete(events, call("signal_list", "{}")));
         Result attempts = new Result();
         start(context, service, repeated, attempts, false, DEFAULT_MS, DEFAULT_BYTES);
@@ -296,7 +266,7 @@ final class LiveDiagnosisAcceptance {
             Result view = new Result();
             start(context, service, model, view, true, DEFAULT_MS, DEFAULT_BYTES);
             view.expect("busy");
-            require(model.requests.isEmpty() && view.previews.isEmpty(), "busy returns before prompt or model");
+            require(model.requests.isEmpty(), "busy returns before model");
         } finally { job.release.countDown(); }
         await(() -> service.liveDiagnosisSource().gate() == null, "job ends normally");
     }
@@ -378,7 +348,7 @@ final class LiveDiagnosisAcceptance {
     private static RecordingDiagnosis start(Context context, ObdService service, Model model, Result view,
                                             boolean cloud, long time, int bytes) {
         RecordingDiagnosis run = RecordingDiagnosis.live(context, service.liveDiagnosisSource(), model, cloud, view, time, bytes);
-        require(run.start(RecordingDiagnosis.QUESTION), "start typed live diagnosis");
+        require(run.start(), "start live diagnosis");
         return run;
     }
     private static Model never() { return new Model((r, i, e) -> { throw new AssertionError("unapproved provider request"); }); }
