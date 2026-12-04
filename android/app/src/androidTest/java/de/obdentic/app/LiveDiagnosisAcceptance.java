@@ -51,8 +51,8 @@ final class LiveDiagnosisAcceptance {
             finished.countDown();
         }
         void expect(String expected) throws InterruptedException {
-            // A phone writes the local audit slower than the emulator; the diagnosis itself stops at 60 s.
-            require(finished.await(70, TimeUnit.SECONDS), "no terminal status: " + expected);
+            // A phone writes the local audit slower than the emulator; the cap tests run 50 requests or 100 calls.
+            require(finished.await(180, TimeUnit.SECONDS), "no terminal status: " + expected);
             require(expected.equals(outcome), "expected " + expected + ", got " + outcome);
         }
     }
@@ -279,7 +279,7 @@ final class LiveDiagnosisAcceptance {
         });
         int before = count(link, "0110");
         Result proposals = new Result();
-        start(context, service, flood, proposals, false, DEFAULT_MS, DEFAULT_BYTES);
+        start(context, service, flood, proposals, false, 180_000, DEFAULT_BYTES);
         proposals.expect("tool_limit");
         // Automatic recording keeps polling MAF in the background, so the adapter log is only a lower bound here.
         long executed = proposals.steps.stream().filter(s -> s.title.startsWith("Signal lesen") && RecordingDiagnosis.Step.DONE.equals(s.state)).count();
@@ -303,10 +303,11 @@ final class LiveDiagnosisAcceptance {
         await(() -> service.liveDiagnosisSource().gate() == null, "job ends normally");
     }
 
-    // #416: a job that starts while the diagnosis runs makes the next read a "busy" result for the model; the diagnosis goes on.
+    // #416: a job that starts while the diagnosis runs makes the next read a "busy" result for the model; the diagnosis
+    // waits for the adapter, the next read succeeds again, and the diagnosis completes.
     private static void busyDuringDiagnosis(Context context, ObdService service, SharedFixtureLink link) throws Exception {
         SharedFixtureLink.Hold job = new SharedFixtureLink.Hold("03");
-        JSONObject[] afterBusy = new JSONObject[1];
+        JSONObject[] afterBusy = new JSONObject[1], afterRetry = new JSONObject[1];
         Model model = new Model((request, attempt, events) -> {
             if (attempt == 1) { complete(events, call("signal_list", "{}")); return; }
             if (attempt == 2) {
@@ -314,28 +315,30 @@ final class LiveDiagnosisAcceptance {
                 service.runJob("dtc.scan");
                 require(job.entered.await(4, TimeUnit.SECONDS), "job started during the diagnosis");
                 complete(events, read(signalId(request, "engine.maf")));
+                new Thread(() -> { SystemClock.sleep(500); job.release.countDown(); }).start();
                 return;
             }
-            afterBusy[0] = request;
-            job.release.countDown();
-            complete(events, message(new JSONObject().put("findings", "Adapter war belegt").put("uncertainty", "Kein Messwert")
-                .put("missing_evidence", "MAF").put("evidence", new JSONArray()).toString()));
+            if (attempt == 3) { afterBusy[0] = request; complete(events, read(signalId(request, "engine.maf"))); return; }
+            afterRetry[0] = request;
+            complete(events, message(new JSONObject().put("findings", "MAF nach belegtem Adapter gelesen").put("uncertainty", "Synthetisch")
+                .put("missing_evidence", "Keine").put("evidence", new JSONArray()).toString()));
         });
         Result view = new Result();
         try {
             start(context, service, model, view, false, DEFAULT_MS, DEFAULT_BYTES);
             view.expect("completed");
         } finally { job.release.countDown(); }
-        boolean busyResult = false;
-        JSONArray input = afterBusy[0].getJSONArray("input");
-        for (int i = 0; i < input.length(); i++) {
-            JSONObject item = input.getJSONObject(i);
-            if (!"function_call_output".equals(item.optString("type"))) continue;
-            JSONArray outcomes = new JSONObject(item.getString("output")).getJSONArray("outcomes");
-            for (int j = 0; j < outcomes.length(); j++) busyResult |= "busy".equals(outcomes.getJSONObject(j).optString("outcome"));
-        }
-        require(busyResult && model.requests.size() == 3, "#416 the busy read reaches the model as a result and the diagnosis continues");
+        require(lastOutput(afterBusy[0]).getJSONArray("outcomes").toString().contains("\"busy\"")
+            && lastOutput(afterRetry[0]).getJSONArray("facts").length() == 1 && model.requests.size() == 4,
+            "#416 the busy read reaches the model as a result, the next read works again and the diagnosis completes");
         await(() -> service.liveDiagnosisSource().gate() == null, "job ends normally");
+    }
+
+    private static JSONObject lastOutput(JSONObject request) throws Exception {
+        JSONArray input = request.getJSONArray("input");
+        for (int i = input.length() - 1; i >= 0; i--)
+            if ("function_call_output".equals(input.getJSONObject(i).optString("type"))) return new JSONObject(input.getJSONObject(i).getString("output"));
+        throw new AssertionError("no tool result in request");
     }
 
     // REQ-051.7: cancel or expire during the stored-code exchange; no pending-code or later request starts.

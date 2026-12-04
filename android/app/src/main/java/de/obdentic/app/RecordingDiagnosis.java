@@ -268,6 +268,7 @@ public final class RecordingDiagnosis {
         JSONObject sharing = live == null ? facts.wire : liveFacts.wire();
         int proposals = 0;
         boolean disclosed = false;
+        int busyRounds = 0;
         // #416: the conversation so far, as validated function calls and their closed results; never model text (REQ-050.14)
         final JSONArray history = new JSONArray();
         for (int attempt = 1; attempt <= REQUESTS; attempt++) {
@@ -337,6 +338,7 @@ public final class RecordingDiagnosis {
             JSONArray output = reply.response.optJSONArray("output");
             if (output == null) return "incomplete";
             boolean called = false;
+            int calls = 0, busyCalls = 0;
             StringBuilder text = new StringBuilder();
             for (int i = 0; i < output.length(); i++) {
                 JSONObject item = output.optJSONObject(i);
@@ -398,7 +400,7 @@ public final class RecordingDiagnosis {
                     } catch (IOException e) {
                         if (live != null && "busy".equals(toolFailure.get()) && !audit.failed()) {
                             // #416: another job holds the adapter; the model learns it and may wait or read later
-                            result[0] = new AgentAuditSession.ToolResult(new JSONObject().put("tool", name).put("outcome", "busy"), null, null);
+                            result[0] = busyResult(name);
                         } else {
                             emit(toolStep, Step.FAILED, toolTitle(name, args) + " · " + (toolFailure.get() == null ? "fehlgeschlagen" : toolFailure.get()), "Argumente: " + args, true);
                             if (toolFailure.get() != null && !audit.failed()) throw failure(toolFailure.get());
@@ -408,6 +410,10 @@ public final class RecordingDiagnosis {
                     if (!allowed) {
                         emit(toolStep, Step.FAILED, toolTitle(name, args) + " · abgelehnt, nicht erlaubt", "Argumente: " + args, true);
                         return "tool_refused";
+                    }
+                    if (live != null) {
+                        JSONObject interrupted = result[0].local.optJSONObject("interrupted");
+                        if (interrupted != null && "busy".equals(interrupted.optString("status"))) result[0] = busyResult(name);
                     }
                     JSONObject produced = live == null ? raw : result[0].local;
                     emit(toolStep, "ok".equals(produced.optString("outcome")) ? Step.DONE : Step.FAILED,
@@ -430,6 +436,8 @@ public final class RecordingDiagnosis {
                     history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
                         .put("output", (live == null ? facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
                     called = true;
+                    calls++;
+                    if (live != null && "busy".equals(result[0].local.optString("outcome"))) busyCalls++;
                 } else if ("message".equals(item.optString("type"))) {
                     JSONArray parts = item.optJSONArray("content");
                     for (int j = 0; parts != null && j < parts.length(); j++) {
@@ -446,6 +454,11 @@ public final class RecordingDiagnosis {
                 return "completed";
             }
             hasFacts = true;
+            if (calls > 0 && busyCalls == calls) {
+                // #416: every call met another job; wait for the adapter instead of spending requests, and give up after a few rounds
+                if (++busyRounds >= BUSY_ROUNDS) return "busy";
+                waitWhileBusy();
+            } else busyRounds = 0;
         }
         return "request_limit";
     }
@@ -511,7 +524,7 @@ public final class RecordingDiagnosis {
             .put("parallel_tool_calls", true).put("tool_choice", hasFacts ? "auto" : "required")
             .put("tools", new JSONArray().put(new JSONObject().put("type", "namespace").put("name", "live")
                 .put("description", "Read the current session without mutation.").put("tools", tools)))
-            .put("input", input).put("instructions", "Antworte auf Deutsch. Du arbeitest in mehreren Schritten; deine früheren Aufrufe und ihre Ergebnisse stehen im Verlauf, rufe ein Werkzeug nicht erneut auf, dessen Ergebnis schon vorliegt. Üblich: vehicle_info und signal_list je einmal, dann gezielt mehrere signal_read in einer Antwort, dann dtc_scan einmal. Liefert ein Werkzeug busy, lies später erneut. Nutze nur die Fakten aus dem Verlauf. Gib zum Schluss ein JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste der Belegnummern) zurück. Unterscheide Messung und Schlussfolgerung; unbekannte oder alte Werte beweisen keinen gesunden Zustand. Erfinde keine Belege.");
+            .put("input", input).put("instructions", "Antworte auf Deutsch. Du arbeitest in mehreren Schritten; deine früheren Aufrufe und ihre Ergebnisse stehen im Verlauf, rufe ein Werkzeug nicht erneut auf, dessen Ergebnis schon vorliegt. Üblich: vehicle_info und signal_list je einmal, dann gezielt mehrere signal_read in einer Antwort, dann dtc_scan einmal. Liefert ein Werkzeug busy, war der Adapter belegt; lies später erneut. Nutze nur die Fakten aus dem Verlauf; ob ein Wert aktuell ist, sagt die letzte Faktenmeldung (freshness). Gib zum Schluss ein JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste der Belegnummern) zurück. Unterscheide Messung und Schlussfolgerung; unbekannte oder alte Werte beweisen keinen gesunden Zustand. Erfinde keine Belege.");
     }
 
     private static String formatFinding(String text, JSONObject shared) {
@@ -622,6 +635,23 @@ public final class RecordingDiagnosis {
     }
     private static String kib(int bytes) { return bytes < 1024 ? bytes + " B" : String.format(java.util.Locale.GERMANY, "%.1f KiB", bytes / 1024.0); }
     private static String seconds(long millis) { return String.format(java.util.Locale.GERMANY, "%.1f s", millis / 1000.0); }
+
+    /** #416: responses whose every call met another job before the diagnosis ends with "busy", and the wait between them. */
+    private static final int BUSY_ROUNDS = 3;
+    private static final long BUSY_WAIT_MS = 10_000;
+
+    private static AgentAuditSession.ToolResult busyResult(String tool) throws JSONException {
+        return new AgentAuditSession.ToolResult(new JSONObject().put("tool", tool).put("outcome", "busy"), null, null);
+    }
+
+    /** Wait, at most {@link #BUSY_WAIT_MS}, until no other job holds the adapter; cancellation and deadline still apply. */
+    private void waitWhileBusy() throws InterruptedException {
+        long until = SystemClock.elapsedRealtime() + BUSY_WAIT_MS;
+        while ("busy".equals(live.gate()) && SystemClock.elapsedRealtime() < until) {
+            check();
+            Thread.sleep(200);
+        }
+    }
 
     private static int size(JSONObject json) { return json.toString().getBytes(StandardCharsets.UTF_8).length; }
     private static JSONObject nativeCall(long handle, String action, String argument) throws JSONException {

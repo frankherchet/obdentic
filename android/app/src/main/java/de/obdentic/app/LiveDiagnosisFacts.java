@@ -124,11 +124,16 @@ final class LiveDiagnosisFacts {
 
     /**
      * #416: what one call added, in the same closed projection as {@link #wire()}: the new facts and outcomes, and for the
-     * listing tools the vehicle summary or the signal list. It is the call's result in the conversation.
+     * listing tools the vehicle summary or the signal list. It is the call's result in the conversation. Freshness is left out:
+     * it changes over the run, and the current facts message at the end of each request is the one that states it.
      */
     JSONObject result(String tool, int factsBefore, int outcomesBefore) throws JSONException {
         JSONArray added = new JSONArray(), failed = new JSONArray();
-        for (int i = factsBefore; i < facts.length(); i++) added.put(facts.getJSONObject(i));
+        for (int i = factsBefore; i < facts.length(); i++) {
+            JSONObject fact = new JSONObject(facts.getJSONObject(i).toString());
+            fact.remove("freshness");
+            added.put(fact);
+        }
         for (int i = outcomesBefore; i < outcomes.length(); i++) failed.put(outcomes.getJSONObject(i));
         JSONObject result = new JSONObject().put("tool", tool).put("facts", added).put("outcomes", failed);
         if ("vehicle_info".equals(tool)) result.put("vehicle", vehicle);

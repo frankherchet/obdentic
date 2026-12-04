@@ -52,7 +52,7 @@ final class RecordingDiagnosisAcceptance {
             this.status = status; this.finding = finding; this.evidence = evidence; finished.countDown();
         }
         void expect(String expected) throws InterruptedException {
-            require(finished.await(25, TimeUnit.SECONDS), "diagnosis did not finish: " + expected);
+            require(finished.await(120, TimeUnit.SECONDS), "diagnosis did not finish: " + expected); // the cap tests run 50 requests or 101 calls
             require(expected.equals(status), "expected " + expected + ", got " + status);
         }
     }

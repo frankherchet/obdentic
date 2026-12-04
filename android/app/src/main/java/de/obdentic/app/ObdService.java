@@ -555,6 +555,8 @@ public final class ObdService extends Service {
         }
 
         public AgentAuditSession.ToolResult tool(String name,String args) throws Exception {
+            // #416: "busy" refuses one call only; a later call runs once the other job is done
+            synchronized(diagnosisLock) { if("busy".equals(blockedExchange)) blockedExchange=null; }
             return onWorker(() -> {
                 if(!begun) throw new AgentAuditSession.ModelFailure("session_changed");
                 JSONObject request=new JSONObject(); put(request,"tool",name);
