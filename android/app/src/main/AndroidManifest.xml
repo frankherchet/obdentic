@@ -21,6 +21,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".AgentActivity" android:exported="false" android:label="ChatGPT-Diagnose"
+            android:launchMode="singleTop" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
         <activity android:name=".ReturnActivity" android:exported="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:excludeFromRecents="true" android:noHistory="true">
             <intent-filter>

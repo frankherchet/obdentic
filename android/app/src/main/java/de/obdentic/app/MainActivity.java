@@ -152,8 +152,7 @@ public class MainActivity extends Activity {
     @Override protected void onStart(){super.onStart();getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
     @Override protected void onStop(){getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);super.onStop();}
     @Override protected void onResume(){super.onResume();resumed=this;handler.post(poll);if(service()!=null)service().resumeIfBlocked();}
-    private RecordingDiagnosisDialog recordingDiagnosis;
-    @Override protected void onPause(){handler.removeCallbacks(poll);if(resumed==this)resumed=null;if(firstUseDialog!=null)firstUseDialog.dismiss();if(networkSettingsDialog!=null)networkSettingsDialog.dismiss();if(recordingDiagnosis!=null){recordingDiagnosis.close();recordingDiagnosis=null;}super.onPause();}
+    @Override protected void onPause(){handler.removeCallbacks(poll);if(resumed==this)resumed=null;if(firstUseDialog!=null)firstUseDialog.dismiss();if(networkSettingsDialog!=null)networkSettingsDialog.dismiss();super.onPause();}
     @Override protected void onSaveInstanceState(Bundle out){out.putString("screen",screen.name());out.putString("returnTo",returnTo.name());out.putBoolean("moreChecks",moreChecks);out.putBoolean("recordingSettings",recordingSettings);out.putStringArrayList("fileActions",new ArrayList<>(fileActions));out.putString("pendingExport",pendingExport);super.onSaveInstanceState(out);}
     private android.window.OnBackInvokedCallback backToWorkArea;
     /** Back on a context target returns to its work area; on a work area the system handles back as before. Registered only while needed. */
@@ -217,7 +216,7 @@ public class MainActivity extends Activity {
         status.setTextColor(phase.equals("error")?0xffffa79c:MUTED);
         if(!historyMode.equals(mode)){historyMode=mode;histories.clear();lastSamples.clear();}
         collectHistory();
-        String key=pending.signature()+"|"+screen+"|"+mode+"|"+phase+"|"+state.optString("recording")+"|"+state.optString("autoRecording")+state.optBoolean("autoRecord")+"|"+array("selected").toString()+"|"+state.opt("vehicles")+"|"+udsStructureKey();
+        String key=pending.signature()+"|"+screen+"|"+mode+"|"+phase+"|"+state.optString("recording")+"|"+state.optString("autoRecording")+state.optBoolean("autoRecord")+"|"+array("selected").toString()+"|"+state.opt("vehicles")+"|"+udsStructureKey()+"|"+agentState();
         if(screen==Screen.LIVE)key+="|"+smartStructureKey()+"|"+state.opt("component")+"|"+gapStructureKey()+"|"+coverageKind(state)+"|"+(array("values").length()>0);
         if(screen==Screen.LIVE&&mode.equals("replay"))key+="|"+state.optBoolean("busy")+"|"+state.optString("replayFile");
         if(screen==Screen.DIAGNOSE||screen==Screen.AUFNAHMEN||screen==Screen.ADAPTER)key+="|"+state.optBoolean("busy");
@@ -420,18 +419,26 @@ public class MainActivity extends Activity {
     private static String duration(long ms){long s=ms/1000;return s>=60?(s/60)+" min "+(s%60)+" s":s+" s";}
     private void render(){body.removeAllViews();valueViews.clear();freshnessViews.clear();graphViews.clear();rangeViews.clear();udsRemaining=null;coverageView=null;smartSummary=smartChanges=smartSessions=null;
         switch(screen){case LIVE:live();break;case DIAGNOSE:diagnose();break;case AUFNAHMEN:recordings();break;case ADAPTER:connection();break;case FAHRZEUGE:vehicles();break;default:accountTab();}}
+    /** #418: a diagnosis runs in the agent window; while one runs, every start button reopens it instead of starting another. */
+    private static boolean agentRunning(){AgentRun run=AgentRun.current();return run!=null&&run.running();}
+    /** A finished run stays viewable until the next one starts, so its outcome and finding remain reachable (REQ-059.4). */
+    private static boolean agentFinished(){AgentRun run=AgentRun.current();return run!=null&&!run.running();}
+    private static String agentState(){return agentRunning()?"running":agentFinished()?"finished":"none";}
+    private void openAgentWindow(){startActivity(new Intent(this,AgentActivity.class));}
     private void openRecordingDiagnosis(String filename){
+        if(agentRunning()){openAgentWindow();return;}
         try {
-            recordingDiagnosis=new RecordingDiagnosisDialog(this,service().replayDiagnosisSource(filename));
-            recordingDiagnosis.show();
+            AgentRun.startRecording(this,service().replayDiagnosisSource(filename),new ChatGptRecordingModel(ChatGptAccount.get(this)));
+            openAgentWindow();
         } catch(java.io.IOException e){toast(e.getMessage());}
     }
     private void openLiveDiagnosis(){
+        if(agentRunning()){openAgentWindow();return;}
         RecordingDiagnosis.LiveSource source=service().liveDiagnosisSource();
         String blocked=source.gate();
-        if(blocked!=null){toast(RecordingDiagnosisDialog.message(blocked,true));return;}
-        recordingDiagnosis=new RecordingDiagnosisDialog(this,source);
-        recordingDiagnosis.show();
+        if(blocked!=null){toast(AgentRun.message(blocked,true));return;}
+        AgentRun.startLive(this,source,new ChatGptRecordingModel(ChatGptAccount.get(this)));
+        openAgentWindow();
     }
     private void live(){
         title("Live");
@@ -442,8 +449,9 @@ public class MainActivity extends Activity {
             LinearLayout assistant=card();
             note(assistant,"AUFNAHME ANALYSIEREN",ACCENT);
             note(assistant,filename.isEmpty()?"Keine Aufnahme ausgewählt":filename,MUTED);
-            Button analyze=addButton(assistant,"Diagnose mit ChatGPT",()->act(()->openRecordingDiagnosis(filename)));
-            analyze.setEnabled(!filename.isEmpty()&&!state.optBoolean("busy"));
+            Button analyze=addButton(assistant,agentRunning()?"Laufende ChatGPT-Diagnose öffnen":"Diagnose mit ChatGPT",()->act(()->openRecordingDiagnosis(filename)));
+            analyze.setEnabled(agentRunning()||!filename.isEmpty()&&!state.optBoolean("busy"));
+            if(agentFinished()&&!AgentRun.current().live())addButton(assistant,"Letzte Diagnose ansehen",this::openAgentWindow);
         }
         boolean recordingNow=!state.optString("recording").isEmpty();
         if(!replay&&!ready){
@@ -774,10 +782,12 @@ public class MainActivity extends Activity {
         JSONObject vehicle=state.optJSONObject("vehicle");boolean inventoryShown=vehicle!=null&&vehicle.length()>0;
         if(!inventoryShown)smallNote(v,lastFailed.equals("inventory")?"Beim letzten Versuch nicht erfasst":"Noch nicht erfasst · liest FIN und antwortende Steuergeräte",MUTED);
         if(inventoryShown)showInventory(vehicle);
-        if("live".equals(state.optString("mode"))&&"ready".equals(state.optString("phase"))){
+        boolean liveReady="live".equals(state.optString("mode"))&&"ready".equals(state.optString("phase")),lastLive=agentFinished()&&AgentRun.current().live();
+        if(agentRunning()||liveReady||lastLive){
             LinearLayout assistant=card();note(assistant,"LIVE-DIAGNOSE MIT CHATGPT",ACCENT);
-            smallNote(assistant,"Startet sofort, auch während der Fahrt. Liest vorhandene Signale und Fehlercodes, ändert nichts; die gelesenen Fakten gehen an ChatGPT.",MUTED);
-            addButton(assistant,"Live-Diagnose starten",()->act(this::openLiveDiagnosis));
+            smallNote(assistant,agentRunning()?"Eine ChatGPT-Diagnose läuft im Hintergrund weiter.":"Startet sofort, auch während der Fahrt, im eigenen Fenster. Liest vorhandene Signale und Fehlercodes, ändert nichts; die gelesenen Fakten gehen an ChatGPT. Das Fenster darfst du verlassen, die Diagnose läuft weiter.",MUTED);
+            if(agentRunning()||liveReady)addButton(assistant,agentRunning()?"Laufende Diagnose öffnen":"Live-Diagnose starten",()->act(this::openLiveDiagnosis));
+            if(lastLive)addButton(assistant,"Letzte Diagnose ansehen",this::openAgentWindow);
         }
         boolean extended=udsActive(state);
         if(extended)udsSessionCard(); // the way back to the standard session stays reachable without opening the checks

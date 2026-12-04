@@ -70,6 +70,7 @@ final class LiveDiagnosisAcceptance {
             service.setAutoRecord(true);
             SharedFixtureLink link = connect(inst, service, 22);
             ui(inst, link);
+            agentWindow(inst, context, service);
             normal(context, service, link, audit);
             rejectsAmbiguousArguments(context, service, link);
             limits(context, service, link);
@@ -99,7 +100,7 @@ final class LiveDiagnosisAcceptance {
         return link;
     }
 
-    // #410: opening the live dialog starts without a typed question.
+    // #410/#418: one tap opens the full-screen agent window, which starts without a typed question.
     private static void ui(Instrumentation inst, SharedFixtureLink link) throws Exception {
         inst.runOnMainSync(() -> {
             MainActivity activity = MainActivity.resumed;
@@ -110,36 +111,56 @@ final class LiveDiagnosisAcceptance {
             android.view.View launch = findText(root, "Live-Diagnose starten", true);
             require(launch != null && launch.performClick(), "open live diagnosis");
         });
-        java.lang.reflect.Field composer = MainActivity.class.getDeclaredField("recordingDiagnosis");
-        composer.setAccessible(true);
-        java.util.concurrent.atomic.AtomicReference<android.app.AlertDialog> displayed = new java.util.concurrent.atomic.AtomicReference<>();
-        await(() -> {
-            inst.runOnMainSync(() -> {
-                try {
-                    Object controller = composer.get(MainActivity.resumed);
-                    if (controller == null) return;
-                    java.lang.reflect.Field window = controller.getClass().getDeclaredField("dialog");
-                    window.setAccessible(true);
-                    android.app.AlertDialog dialog = (android.app.AlertDialog) window.get(controller);
-                    if (dialog.isShowing() && findText(dialog.getWindow().getDecorView(), "Quelle: aktuelle Live-Verbindung", false) != null) displayed.set(dialog);
-                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
-            });
-            return displayed.get() != null;
-        }, "live dialog with source label");
-        android.app.AlertDialog dialog = displayed.get();
         await(() -> {
             java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean();
             inst.runOnMainSync(() -> {
-                android.view.View root = dialog.getWindow().getDecorView();
-                require(!hasEditText(root), "#410 live dialog has no text input");
-                // #413: the dialog shows the budget line and either its first step or, without an eligible test account, the outcome
-                started.set(containsText(root, "Laufzeit ") && containsText(root, "Werkzeuge ")
+                AgentActivity window = AgentActivity.resumed;
+                if (window == null) return;
+                android.view.View root = window.getWindow().getDecorView();
+                require(!hasEditText(root), "#410 the agent window needs no text input");
+                // REQ-059.1 / #413: a full-screen window with the budget line and its first step, or the outcome without an eligible test account
+                started.set(root.getWidth() > 0 && containsText(root, "Laufzeit ") && containsText(root, "Werkzeuge ")
                     && (containsText(root, "Live-Sitzung") || containsText(root, "Kein berechtigtes ChatGPT-Konto")));
             });
             return started.get();
-        }, "#410 opening live dialog starts diagnosis");
-        inst.runOnMainSync(dialog::dismiss);
-        await(() -> ObdService.current.liveDiagnosisSource().gate() == null, "dialog cancellation releases live source");
+        }, "REQ-059.1 one tap opens the agent window and starts the diagnosis");
+        inst.runOnMainSync(() -> { AgentActivity.resumed.pressCancel(); AgentActivity.resumed.finish(); });
+        await(() -> !AgentRun.current().running() && ObdService.current.liveDiagnosisSource().gate() == null, "cancelling releases the live source");
+        await(() -> MainActivity.resumed != null, "back at the workbench");
+    }
+
+    // REQ-059.2/.3/.4: the run outlives its window; reopening shows the whole history; a second start reopens the same run.
+    private static void agentWindow(Instrumentation inst, Context context, ObdService service) throws Exception {
+        CountDownLatch answer = new CountDownLatch(1);
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) { complete(events, call("vehicle_info", "{}")); return; }
+            // Plain text, not the JSON contract: the run ends "incomplete", an outcome no live audit lookup below uses.
+            require(answer.await(30, TimeUnit.SECONDS), "test released the answer");
+            complete(events, message("Fenster wieder geöffnet"));
+        });
+        AgentRun run = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        inst.startActivitySync(new android.content.Intent(context, AgentActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+        await(() -> run.steps().stream().anyMatch(s -> s.title.startsWith("Fahrzeuginfos lesen") && RecordingDiagnosis.Step.DONE.equals(s.state)), "first call done");
+        inst.runOnMainSync(() -> AgentActivity.resumed.finish());
+        await(() -> AgentActivity.resumed == null, "window closed");
+        await(() -> model.requests.size() == 2, "second request waits for the answer");
+        require(run.running() && AgentRun.startLive(context, service.liveDiagnosisSource(), model) == run && model.requests.size() == 2,
+            "REQ-059.2/.3 the run continues without its window and a second start returns the same run");
+        inst.startActivitySync(new android.content.Intent(context, AgentActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+        java.util.concurrent.atomic.AtomicBoolean history = new java.util.concurrent.atomic.AtomicBoolean();
+        inst.runOnMainSync(() -> history.set(containsText(AgentActivity.resumed.getWindow().getDecorView(), "Fahrzeuginfos lesen")));
+        require(history.get(), "REQ-059.2 the reopened window shows the earlier steps");
+        answer.countDown();
+        await(() -> !run.running(), "run finished");
+        java.util.concurrent.atomic.AtomicBoolean shown = new java.util.concurrent.atomic.AtomicBoolean();
+        await(() -> {
+            inst.runOnMainSync(() -> shown.set(AgentActivity.resumed != null && containsText(AgentActivity.resumed.getWindow().getDecorView(), "Fenster wieder geöffnet")
+                && containsText(AgentActivity.resumed.getWindow().getDecorView(), AgentRun.message("incomplete", true))));
+            return shown.get();
+        }, "REQ-059.4 the answer and the outcome appear in the open window");
+        require("incomplete".equals(run.outcome()), "the reopened run ended with its own outcome");
+        inst.runOnMainSync(() -> AgentActivity.resumed.finish());
+        await(() -> service.liveDiagnosisSource().gate() == null, "live source released");
     }
 
     private static boolean hasEditText(android.view.View view) {
