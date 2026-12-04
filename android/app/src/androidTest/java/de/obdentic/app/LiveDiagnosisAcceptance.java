@@ -41,11 +41,11 @@ final class LiveDiagnosisAcceptance {
 
     private static final class Result implements RecordingDiagnosis.View {
         final CountDownLatch finished = new CountDownLatch(1);
-        final List<String> progress = Collections.synchronizedList(new ArrayList<>());
+        final List<RecordingDiagnosis.Step> steps = Collections.synchronizedList(new ArrayList<>());
         String outcome, finding;
         JSONArray evidence;
         Result() {}
-        @Override public void progress(String text) { progress.add(text); }
+        @Override public void step(RecordingDiagnosis.Step step) { steps.add(step); }
         @Override public void finished(String outcome, String finding, JSONArray evidence) {
             this.outcome = outcome; this.finding = finding; this.evidence = evidence;
             finished.countDown();
@@ -131,7 +131,9 @@ final class LiveDiagnosisAcceptance {
             inst.runOnMainSync(() -> {
                 android.view.View root = dialog.getWindow().getDecorView();
                 require(!hasEditText(root), "#410 live dialog has no text input");
-                started.set(findText(root, "Schreibgeschützt. Die gelesenen Fakten gehen an ChatGPT.", false) == null);
+                // #413: the dialog shows the budget line and either its first step or, without an eligible test account, the outcome
+                started.set(containsText(root, "Laufzeit ") && containsText(root, "Werkzeuge ")
+                    && (containsText(root, "Live-Sitzung") || containsText(root, "Kein berechtigtes ChatGPT-Konto")));
             });
             return started.get();
         }, "#410 opening live dialog starts diagnosis");
@@ -144,6 +146,16 @@ final class LiveDiagnosisAcceptance {
         if (view instanceof android.view.ViewGroup) {
             android.view.ViewGroup group = (android.view.ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) if (hasEditText(group.getChildAt(i))) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsText(android.view.View view, String part) {
+        if (!view.isShown()) return false;
+        if (view instanceof android.widget.TextView && ((android.widget.TextView) view).getText().toString().contains(part)) return true;
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) if (containsText(group.getChildAt(i), part)) return true;
         }
         return false;
     }
@@ -193,7 +205,14 @@ final class LiveDiagnosisAcceptance {
         JSONArray transcript = audit.read("completed");
         RecordingDiagnosisAcceptance.assertDisclosure(transcript, model.requests.size());
         require(transcript.toString().contains("unknown_signal"), "typed missing signal remains in local audit");
-        require(view.evidence.length() > 0 && !view.progress.isEmpty(), "live evidence and progress exposed");
+        require(view.evidence.length() > 0, "live evidence exposed");
+        // REQ-058.1/.3: one line per request and per tool call, with plain-language result and full detail
+        require(lastDone(view, "Signalliste lesen").title.contains("Signale verfügbar"), "REQ-058.1 signal list line with a one-line result");
+        RecordingDiagnosis.Step read = lastDone(view, "Signal lesen · signal");
+        require(read.title.contains("engine.maf = 10") && read.expandable && read.detail.contains("\"outcome\""), "REQ-058.1 signal read line names the value; detail holds the result");
+        require(view.steps.stream().anyMatch(s -> s.title.startsWith("Signal lesen · signal999") && RecordingDiagnosis.Step.FAILED.equals(s.state)), "REQ-058.1 an unknown signal is a failed line, not hidden");
+        RecordingDiagnosis.Step last = view.steps.get(view.steps.size() - 1);
+        require(view.steps.stream().anyMatch(s -> s.title.startsWith("Anfrage 3 von 4")) && last.requests == 3 && last.tools == 3, "REQ-058.4 requests and tool calls are counted");
         for (int i = 0; i < view.evidence.length(); i++) {
             JSONObject evidence = view.evidence.getJSONObject(i).getJSONObject("capture");
             try (RandomAccessFile capture = new RandomAccessFile(new File(context.getFilesDir(), "recordings/" + evidence.getString("recording_ref")), "r")) {
@@ -202,6 +221,15 @@ final class LiveDiagnosisAcceptance {
                 require("assistant.tool".equals(row.optString("action")), "exact evidence points to the live tool capture event");
             }
         }
+    }
+
+    private static RecordingDiagnosis.Step lastDone(Result view, String prefix) {
+        RecordingDiagnosis.Step found = null;
+        synchronized (view.steps) {
+            for (RecordingDiagnosis.Step s : view.steps) if (s.title.startsWith(prefix) && RecordingDiagnosis.Step.DONE.equals(s.state)) found = s;
+        }
+        if (found == null) throw new AssertionError("no finished step " + prefix);
+        return found;
     }
 
     // REQ-051.2/.6: malformed provider JSON cannot be normalized into a permitted adapter request.

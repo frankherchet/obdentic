@@ -60,3 +60,7 @@ The tentative reference for a later experiment is the existing documented Mi 9T 
 ## Amendment 2026-12-03 (#410, owner decision)
 
 Without an explicitly chosen audit folder the audit uses the user-selected recording export folder, under the same rule: a persisted read/write grant on a primary internal-storage tree of the local document provider. This replaces "never a fallback directory" above for that one case; cloud and removable providers stay excluded. Because that folder also holds exported recordings and logs, the outside-change catalog covers only audit files (`obdentic-agent-*.jsonl` and in-app export copies `obdentic-export-*.jsonl`); a changed, added or removed audit file still stops appends and retention.
+
+## Amendment 2026-12-04 (#412)
+
+The first real use showed that the shared export folder makes every append slow: with about 300 recordings each catalog check listed the whole folder, an append took about 3 s and the 60-second diagnosis budget ran out. Without a chosen audit folder the audit therefore lives in its own subfolder `Diagnoseprotokolle` of the export folder, created once through the same tree grant and then reused. Catalog, retention and size accounting cover only that subfolder. A chosen audit folder is used as before, including the audit-file filter of the 2026-12-03 amendment.

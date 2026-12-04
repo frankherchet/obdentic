@@ -1295,7 +1295,7 @@ requirements:
       - id: REQ-045.22
         text: "Failure condition an outgoing diagnostic payload contains disallowed secret material → safe stop: Reject it before sending without logging the forbidden material. Disallowed material is any exact value, or substring of at least 16 characters, of the app's current access, refresh or ID token, client ID, authorization code, or the PKCE verifier or state of a running sign-in, obtained from the account store and sign-in flow; it also includes JWT or Bearer shapes detected using the existing AppLog patterns. Do not use a heuristic classifier. VINs and ECU identifiers are not secret material under this rule. Never alter the private record of a payload that was actually sent to make it appear compliant."
       - id: REQ-045.23
-        text: "Normal flow: Before the first audited session, the user explicitly selects a SAF directory on shared internal device storage provided by a local document provider; cloud providers are not allowed. Without such a selection the audit uses the user-selected recording export folder, under the same local-provider rule (amended #410). The app warns that full unencrypted JSONL files will be visible in the file manager and can be copied or backed up outside OBDentic without its export preview. The app itself does not upload or back up the audit or select a remote provider. The model cannot select or change the directory."
+        text: "Normal flow: Before the first audited session, the user explicitly selects a SAF directory on shared internal device storage provided by a local document provider; cloud providers are not allowed. Without such a selection the audit uses its own subfolder „Diagnoseprotokolle“ of the user-selected recording export folder, under the same local-provider rule (amended #410, #412). The app warns that full unencrypted JSONL files will be visible in the file manager and can be copied or backed up outside OBDentic without its export preview. The app itself does not upload or back up the audit or select a remote provider. The model cannot select or change the directory."
       - id: REQ-045.24
         text: "Normal flow: Export through OBDentic requires explicit session selection, a sensitive-data warning and a redaction preview before the user confirms the output; the local source audit remains unchanged. The fixed redaction categories are VIN; ECU identifiers and serials; odometer; adapter and device addresses; and account/e-mail. All categories are preselected. A match is every occurrence, also inside free text, of an exact value the app knows for a category: the VIN and the ECU identifiers and serials of the vehicle record, the odometer values read, the known adapter address and the account e-mail or subject. Unknown values are not guessed and no heuristic pattern is used; the preview shows every match and states \"Erkannt werden nur Werte, die die App kennt.\" File-manager copies are not controlled by this workflow."
       - id: REQ-045.25
@@ -1314,6 +1314,8 @@ requirements:
         text: "Failure condition an encoded JSONL event would exceed 2 MiB → safe stop: Accept an event at the byte limit if the other budgets allow it; refuse a larger event without truncation and follow the persistence stop rules."
       - id: REQ-045.32
         text: "Failure condition a session would record more than 10,000 events → safe stop: The 10,000th event can be written; do not begin work that requires an event beyond the cap. Mark an interrupted audit honestly if an end marker cannot be persisted."
+      - id: REQ-045.33
+        text: "Failure condition the export folder holds many other files (recordings, logs) → back on track: Without a chosen audit folder every audit file goes into the export folder's audit subfolder, which is created once and then reused; the audit lists and catalogs only that subfolder, so 300 recordings in the export folder neither appear in its catalog nor block an append (#412)."
 
   - id: REQ-046
     title: Reproduce agent and vehicle-session outcomes offline through the real core
@@ -1750,3 +1752,25 @@ requirements:
         text: "Normal flow: The command set is closed: ECU identification, availability check, fault-code scan and resume of an interrupted named recording. A resume names only the interrupted profile; a test sequence is never resumed. The plan emits no raw request, address, service or write."
       - id: REQ-057.8
         text: "Normal flow: The existing automatic-job, resume and fault-code-scan acceptance checks (REQ-020.7/.8, REQ-030.4/.7, REQ-034.1) pass unchanged against the service that executes the plan, and one acceptance run with the automatic survey and fault-code scan switched on reconnects, runs the jobs in the order of REQ-057.1 and resumes the named recording."
+
+  - id: REQ-058
+    title: Show live what a ChatGPT diagnosis is doing
+    type: functional
+    priority: should
+    status: accepted
+    source: "Owner request 2026-12-04 after silent live-diagnosis timeouts (#413, #412)"
+    depends_on: [REQ-045, REQ-050, REQ-051]
+    description: >
+      While a recording or live diagnosis runs, its dialog lists every step as it happens, similar to
+      the activity of a coding-agent CLI: one line per model request and per tool call, the answer text
+      while it is streamed, the remaining budget, and slow local steps. Display only: what is sent,
+      which tools are allowed and what is audited stay as in REQ-045, REQ-050 and REQ-051.
+    acceptance:
+      - id: REQ-058.1
+        text: "Normal flow: Every model request and every tool call becomes one line with its start time, a state (running, done, failed) and its duration once finished. A request line names its number out of four and its size; a tool line names the read in plain words and a one-line result (for example the number of signals or a value with unit). Tapping the line expands the full detail: the exact request sent, or the tool arguments and its local result. A refused or failed call is a failed line, never hidden."
+      - id: REQ-058.2
+        text: "Normal flow: Text the model streams is shown while it arrives, in one line that is updated in place and stays visible after the request completes; a response without streamed deltas shows its final text in the same way."
+      - id: REQ-058.3
+        text: "Failure condition a local audit write takes one second or longer → back on track: The slow write appears as its own warning line with its duration, so time lost to the audit folder is distinguishable from a slow model or network."
+      - id: REQ-058.4
+        text: "Normal flow: The dialog shows the elapsed time, the remaining time of the diagnosis deadline once that deadline runs (live: from the start; recording: from the first model request, before that it says so), and the model requests (of 4) and tool calls (of 12) used so far; after the end every still-running line reads as stopped, the outcome stays below the list, and the whole list can be copied as text."

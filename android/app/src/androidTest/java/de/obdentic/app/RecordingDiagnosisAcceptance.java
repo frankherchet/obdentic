@@ -37,11 +37,17 @@ final class RecordingDiagnosisAcceptance {
 
     private static final class Result implements RecordingDiagnosis.View {
         final CountDownLatch finished = new CountDownLatch(1);
-        final ArrayList<String> progress = new ArrayList<>();
+        final List<RecordingDiagnosis.Step> steps = java.util.Collections.synchronizedList(new ArrayList<>());
         String status, finding;
         JSONArray evidence;
         Result(int ignored) {}
-        @Override public void progress(String text) { progress.add(text); }
+        @Override public void step(RecordingDiagnosis.Step step) { steps.add(step); }
+        RecordingDiagnosis.Step done(String prefix) {
+            RecordingDiagnosis.Step found = null;
+            synchronized (steps) { for (RecordingDiagnosis.Step s : steps) if (s.title.startsWith(prefix) && RecordingDiagnosis.Step.DONE.equals(s.state)) found = s; }
+            if (found == null) throw new AssertionError("no finished step " + prefix);
+            return found;
+        }
         @Override public void finished(String status, String finding, JSONArray evidence) {
             this.status = status; this.finding = finding; this.evidence = evidence; finished.countDown();
         }
@@ -137,6 +143,61 @@ final class RecordingDiagnosisAcceptance {
                 && location.get("recorded_at").equals(event.get("at")), "audit numbers resolve to exact event lines");
         }
 
+        // REQ-058.1/.2/.4: the completed run shows each request and tool call as one line with expandable detail.
+        RecordingDiagnosis.Step firstRequest = replay.done("Anfrage 1 von 4 an ChatGPT");
+        require(firstRequest.expandable && firstRequest.detail.contains("\"recording_inspect\"") && firstRequest.detail.contains("\"synthetic-recording-diagnosis\""),
+            "REQ-058.1 a request line holds the exact request that was sent");
+        RecordingDiagnosis.Step preflightLine = replay.steps.stream().filter(s -> s.title.startsWith("Aufnahme auslesen")
+            && RecordingDiagnosis.Step.DONE.equals(s.state)).findFirst().orElseThrow(() -> new AssertionError("no preflight line"));
+        require(preflightLine.remainingMs == -1 && firstRequest.remainingMs > 0 && firstRequest.remainingMs <= 60_000,
+            "REQ-058.4 the remaining time starts with the first request, not with the dialog");
+        RecordingDiagnosis.Step inspect = replay.done("Aufnahme auslesen");
+        require(inspect.title.contains("Aufnahme gelesen") && inspect.expandable && inspect.detail.contains("\"outcome\""), "REQ-058.1 tool line with one-line result and full detail");
+        require(replay.done("ChatGPT").detail.contains("EGR-Position unbekannt"), "REQ-058.2 the model's answer text is shown");
+        RecordingDiagnosis.Step lastStep = replay.steps.get(replay.steps.size() - 1);
+        require(lastStep.requests == 2 && lastStep.tools == 1, "REQ-058.4 requests and tool calls are counted");
+
+        // REQ-058.2: streamed text appears while it is written, before the diagnosis ends, and updates one line in place.
+        // (Outcomes here are ones no later audit read looks up, so the transcript lookups below stay unambiguous.)
+        String[] answer = new String[1];
+        Model streaming = new Model((body, index, events) -> {
+            if (index == 1) { complete(events, call("recording_inspect", "{}")); return; }
+            JSONArray facts = requestFacts(body);
+            answer[0] = new JSONObject().put("findings", "Gestreamter Befund.").put("uncertainty", "Synthetisch.")
+                .put("missing_evidence", "Keine.").put("evidence", new JSONArray().put(facts.getJSONObject(0).getInt("number"))).toString();
+            events.accept(new JSONObject().put("type", "response.output_text.delta").put("delta", answer[0].substring(0, 12)));
+            events.accept(new JSONObject().put("type", "response.output_text.delta").put("delta", answer[0].substring(12)));
+            complete(events, message(answer[0]));
+        });
+        Result streamed = execute(context, source, streaming, false, new Result(0));
+        streamed.expect("completed");
+        RecordingDiagnosis.Step partialText = null, finalText = null;
+        synchronized (streamed.steps) {
+            for (RecordingDiagnosis.Step s : streamed.steps) {
+                if (partialText == null && RecordingDiagnosis.Step.RUNNING.equals(s.state) && answer[0].substring(0, 12).equals(s.detail)) partialText = s;
+                if (s.title.equals("ChatGPT") && RecordingDiagnosis.Step.DONE.equals(s.state)) finalText = s;
+            }
+        }
+        require(partialText != null && !partialText.expandable && finalText != null && finalText.id == partialText.id
+            && finalText.detail.equals(answer[0]), "REQ-058.2 streamed text is shown live and completed in the same line");
+
+        // REQ-058.3: a slow audit write is shown as its own warning line instead of silent waiting.
+        AgentAuditSession.Sync previousSync = AgentAuditSession.sync;
+        try {
+            // The start event is written before the diagnosis observes its audit, so the second write is the slow one.
+            java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
+            AgentAuditSession.sync = fd -> {
+                fd.sync();
+                if (writes.incrementAndGet() == 2) {
+                    try { Thread.sleep(RecordingDiagnosis.SLOW_AUDIT_MS + 100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                }
+            };
+            Result slow = execute(context, source, new Model((body, index, events) -> complete(events, call("dtc_scan", "{}"))), false, new Result(0));
+            slow.expect("tool_refused");
+            require(slow.steps.stream().anyMatch(s -> RecordingDiagnosis.Step.WARNING.equals(s.state) && s.title.startsWith("Protokoll schreiben dauerte")),
+                "REQ-058.3 a slow audit write is visible");
+        } finally { AgentAuditSession.sync = previousSync; }
+
         Model account = new Model(RecordingDiagnosisAcceptance::tool); account.eligible = false;
         execute(context, source, account, true, new Result(1)).expect("account_unavailable");
         require(account.requests.isEmpty(), "ineligible account sends nothing");
@@ -167,14 +228,17 @@ final class RecordingDiagnosisAcceptance {
         Model repeated = new Model(RecordingDiagnosisAcceptance::tool);
         Result capped = execute(context, source, repeated, false, new Result(0));
         capped.expect("request_limit");
-        require(repeated.requests.size() == 4 && capped.progress.stream().anyMatch(s -> s.contains("4 von 4")) && capped.finding.isEmpty(), "four attempts and no fabricated result");
+        require(repeated.requests.size() == 4 && capped.steps.stream().anyMatch(s -> s.title.startsWith("Anfrage 4 von 4")) && capped.finding.isEmpty(), "four attempts and no fabricated result");
         Model tooMany = new Model((body, index, events) -> {
             JSONObject[] items = new JSONObject[13];
             for (int i = 0; i < items.length; i++) items[i] = call("recording_inspect", "{}");
             complete(events, items);
         });
-        execute(context, source, tooMany, false, new Result(0)).expect("tool_limit");
+        Result capTools = execute(context, source, tooMany, false, new Result(0));
+        capTools.expect("tool_limit");
         require(tooMany.requests.size() == 1, "tool cap prevents a follow-up request");
+        require(capTools.steps.stream().anyMatch(s -> RecordingDiagnosis.Step.FAILED.equals(s.state) && s.title.contains("Werkzeuglimit")),
+            "REQ-058.1 the call beyond the tool cap is a failed line, not hidden");
         for (boolean time : new boolean[] {false, true}) {
             Model stalled = new Model((body, index, events) -> {
                 try { Thread.sleep(8000); }
