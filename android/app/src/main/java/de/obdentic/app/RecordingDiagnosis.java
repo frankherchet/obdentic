@@ -25,8 +25,29 @@ public final class RecordingDiagnosis {
         "[ \\t\\r\\n]*\\{[ \\t\\r\\n]*\"signal\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\"(signal[1-9][0-9]{0,5})\"[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
     private static final long TIME_MS = 60_000;
 
+    /** #413: an audit append at least this slow is shown as its own warning line. */
+    static final long SLOW_AUDIT_MS = 1_000;
+    private static final int DETAIL_LIMIT = 16_000;
+
+    /** #413: one line of the visible activity; a later step with the same id replaces that line (streamed text, tool result). */
+    public static final class Step {
+        public static final String RUNNING = "running", DONE = "done", FAILED = "failed", WARNING = "warning";
+        public final int id;
+        /** Milliseconds since the diagnosis started; the duration is -1 while the step runs. */
+        public final long startedMs, durationMs;
+        public final String title, detail, state;
+        /** Expandable details stay collapsed until tapped; streamed model text is always shown. */
+        public final boolean expandable;
+        /** Model requests and tool proposals used so far, out of 4 and 12. */
+        public final int requests, tools;
+        Step(int id, long startedMs, long durationMs, String title, String detail, String state, boolean expandable, int requests, int tools) {
+            this.id = id; this.startedMs = startedMs; this.durationMs = durationMs; this.title = title; this.detail = detail;
+            this.state = state; this.expandable = expandable; this.requests = requests; this.tools = tools;
+        }
+    }
+
     public interface View {
-        void progress(String text);
+        void step(Step step);
         void finished(String status, String finding, JSONArray evidence);
     }
 
@@ -54,6 +75,10 @@ public final class RecordingDiagnosis {
     private volatile Thread worker;
     private RecordingDiagnosisFacts facts;
     private String finding = "";
+    private volatile long started;
+    private volatile int usedRequests, usedTools;
+    private final java.util.concurrent.atomic.AtomicInteger stepIds = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.ConcurrentHashMap<Integer, Long> stepStarts = new java.util.concurrent.ConcurrentHashMap<>();
 
     public RecordingDiagnosis(Context context, File source, RecordingModelClient model, boolean cloud, View view) {
         this(context, source, model, cloud, view, TIME_MS, BYTES);
@@ -80,6 +105,7 @@ public final class RecordingDiagnosis {
     /** Starting is the user's consent to send the diagnostic facts to ChatGPT (#410); the audit records it. */
     public synchronized boolean start() {
         if (worker != null) return false;
+        started = SystemClock.elapsedRealtime();
         worker = new Thread(this::run, "recording-diagnosis");
         worker.start();
         return true;
@@ -128,7 +154,7 @@ public final class RecordingDiagnosis {
                     String gate = live.gate();
                     if (gate != null) stop(gate);
                 }, 0, 100, TimeUnit.MILLISECONDS);
-                view.progress("Live-Sitzung prüfen …");
+                int session = open("Live-Sitzung prüfen", "", false);
                 check();
                 JSONObject metadata = live.begin(deadline);
                 check();
@@ -139,9 +165,11 @@ public final class RecordingDiagnosis {
                     .put("vehicle_ref", JSONObject.NULL).put("configuration", new JSONObject().put("cloud", cloud).put("live", true))
                     .put("budgets", new JSONObject().put("requests", REQUESTS).put("proposals", PROPOSALS)
                         .put("deadline_ms", timeMs).put("request_bytes", requestBytes)));
+                audit.observe(this::auditTiming);
+                emit(session, Step.DONE, "Live-Sitzung bereit · Protokoll angelegt", "", false);
                 outcome = diagnose(audit, null, null);
             } else {
-            view.progress("Aufnahme prüfen …");
+            int recording = open("Aufnahme prüfen", source.getName(), false);
             core = NativeCore.create((command, wait) -> { throw new IOException("No transport in recording diagnosis"); });
             JSONObject catalog = nativeCall(core, "catalog", "").getJSONObject("data");
             String pin = catalog.optString("knowledge_revision", "unavailable");
@@ -152,12 +180,14 @@ public final class RecordingDiagnosis {
                 .put("configuration", new JSONObject().put("cloud", cloud).put("recording", source.getName()))
                 .put("budgets", new JSONObject().put("requests", REQUESTS).put("proposals", PROPOSALS)
                     .put("deadline_ms", timeMs).put("request_bytes", requestBytes)));
+            audit.observe(this::auditTiming);
             check();
             if (!nativeCall(core, "assistant.recording.select", source.getPath()).optBoolean("ok")) throw failure("recording_unavailable");
             if (!nativeCall(core, "assistant.begin", "").optBoolean("ok")) throw failure("recording_unavailable");
             final long handle = core;
             JSONObject[] inspected = new JSONObject[1];
             JSONObject reference = new JSONObject().put("recording_ref", source.getName());
+            int preflight = open(toolTitle(TOOL, "{}"), "", true);
             audit.runTool("turn1", null, "preflight", TOOL, "{}", true, "recording_preflight", () -> {
                 check();
                 inspected[0] = nativeCall(handle, "assistant.tool", "{\"tool\":\"recording_inspect\"}").getJSONObject("data");
@@ -178,9 +208,12 @@ public final class RecordingDiagnosis {
                 return new AgentAuditSession.ToolResult(result, null, facts == null ? null : reference);
             });
             JSONObject raw = inspected[0];
+            emit(preflight, "ok".equals(raw.optString("outcome")) ? Step.DONE : Step.FAILED,
+                toolTitle(TOOL, "{}") + " · " + toolSummary(TOOL, raw), pretty(raw), true);
             if (!"ok".equals(raw.optString("outcome"))) {
                 throw failure("knowledge_pin_mismatch".equals(raw.optString("reason")) ? "knowledge_pin_mismatch" : "recording_unavailable");
             }
+            emit(recording, Step.DONE, "Aufnahme bereit · Protokoll angelegt", source.getName(), false);
             outcome = diagnose(audit, raw, reference);
             }
         } catch (AgentAuditSession.ModelFailure e) { outcome = e.outcome; }
@@ -219,13 +252,20 @@ public final class RecordingDiagnosis {
             check();
             if (live != null) sharing = liveFacts.wire();
             JSONObject request = request(hasFacts, sharing);
-            if (size(request) > requestBytes) return "size_limit";
+            String requestTitle = "Anfrage " + attempt + " von " + REQUESTS + " an ChatGPT · " + kib(size(request));
+            if (size(request) > requestBytes) {
+                emit(open(requestTitle, "", false), Step.FAILED, requestTitle + " · größer als " + kib(requestBytes) + ", nicht gesendet", "", false);
+                return "size_limit";
+            }
             if (!disclosed) { // #410: the start tap is the consent; recorded once per diagnosis
                 audit.disclosure(true);
                 disclosed = true;
             }
             check();
-            view.progress("Modellantwort · Anfrage " + attempt + " von " + REQUESTS + " …");
+            usedRequests = attempt;
+            final int requestStep = open(requestTitle, pretty(request), true);
+            final int[] textStep = {0};
+            final StringBuilder streamed = new StringBuilder();
             final String approvedRequest = request.toString();
             final boolean approvedHasFacts = hasFacts;
             if (attempt == 1 && live == null) {
@@ -249,6 +289,11 @@ public final class RecordingDiagnosis {
                                 audit.recordModelEvent(requestId, type.endsWith(".delta") ? "response_delta" : "response_item", event);
                                 check();
                                 reply.receive(event);
+                                if ("response.output_text.delta".equals(type)) { // #413: the answer appears while it is written
+                                    streamed.append(event.optString("delta"));
+                                    if (textStep[0] == 0) textStep[0] = open("ChatGPT schreibt …", streamed.toString(), false);
+                                    else emit(textStep[0], Step.RUNNING, "ChatGPT schreibt …", streamed.toString(), false);
+                                }
                             } catch (IOException e) { throw new UncheckedIOException(e); }
                         });
                         check();
@@ -261,19 +306,35 @@ public final class RecordingDiagnosis {
                     }
                 });
             } catch (IOException e) {
+                emit(requestStep, Step.FAILED, requestTitle + " · " + (failure.get() == null ? "Protokoll fehlgeschlagen" : failure.get()), pretty(request), true);
+                if (textStep[0] != 0) emit(textStep[0], Step.FAILED, "ChatGPT · Antwort unvollständig", streamed.toString(), false);
                 if (failure.get() == null || audit.failed()) throw e;
                 return failure.get();
             }
+            emit(requestStep, Step.DONE, requestTitle + " · Antwort erhalten", pretty(request), true);
             JSONArray output = reply.response.optJSONArray("output");
             if (output == null) return "incomplete";
             boolean called = false;
             StringBuilder text = new StringBuilder();
+            for (int i = 0; i < output.length(); i++) {
+                JSONObject item = output.optJSONObject(i);
+                JSONArray parts = item == null || !"message".equals(item.optString("type")) ? null : item.optJSONArray("content");
+                for (int j = 0; parts != null && j < parts.length(); j++) {
+                    JSONObject part = parts.optJSONObject(j);
+                    if (part != null && "output_text".equals(part.optString("type"))) text.append(part.optString("text"));
+                }
+            }
+            String answered = text.length() > 0 ? text.toString() : streamed.toString();
+            if (textStep[0] != 0) emit(textStep[0], Step.DONE, "ChatGPT", answered, false);
+            else if (!answered.isEmpty()) emit(open("ChatGPT", answered, false), Step.DONE, "ChatGPT", answered, false);
+            text.setLength(0);
             for (int i = 0; i < output.length(); i++) {
                 check();
                 JSONObject item = output.getJSONObject(i);
                 if ("function_call".equals(item.optString("type"))) {
                     if (proposals == PROPOSALS) return "tool_limit";
                     proposals++;
+                    usedTools = proposals;
                     String name = item.optString("name"), args = item.optString("arguments");
                     String namespace = item.optString("namespace");
                     boolean allowed = live == null
@@ -282,13 +343,13 @@ public final class RecordingDiagnosis {
                         : "live".equals(namespace) && item.opt("arguments") instanceof String && validLiveCall(name, args);
                     final AgentAuditSession.ToolResult[] result = new AgentAuditSession.ToolResult[1];
                     final AtomicReference<String> toolFailure = new AtomicReference<>();
+                    final int toolStep = open(toolTitle(name, args), "Argumente: " + args, true);
                     try {
                         audit.runTool("turn1", requestId, "proposal" + proposals, name, args, allowed,
                             allowed ? (live == null ? "recording_only" : "live_read_only") : "tool_refused", () -> {
                                 try {
                                     check();
                                     if (live == null) return new AgentAuditSession.ToolResult(raw, null, reference);
-                                    view.progress("Live-Daten lesen …");
                                     check();
                                     String nativeArgs = args;
                                     if ("signal_read".equals(name)) {
@@ -308,10 +369,17 @@ public final class RecordingDiagnosis {
                                 }
                             });
                     } catch (IOException e) {
+                        emit(toolStep, Step.FAILED, toolTitle(name, args) + " · " + (toolFailure.get() == null ? "fehlgeschlagen" : toolFailure.get()), "Argumente: " + args, true);
                         if (toolFailure.get() != null && !audit.failed()) throw failure(toolFailure.get());
                         throw e;
                     }
-                    if (!allowed) return "tool_refused";
+                    if (!allowed) {
+                        emit(toolStep, Step.FAILED, toolTitle(name, args) + " · abgelehnt, nicht erlaubt", "Argumente: " + args, true);
+                        return "tool_refused";
+                    }
+                    JSONObject produced = live == null ? raw : result[0].local;
+                    emit(toolStep, "ok".equals(produced.optString("outcome")) ? Step.DONE : Step.FAILED,
+                        toolTitle(name, args) + " · " + toolSummary(name, produced), "Argumente: " + args + "\n\n" + pretty(produced), true);
                     check();
                     if (live != null) {
                         JSONObject interrupted = result[0].local.optJSONObject("interrupted");
@@ -419,6 +487,91 @@ public final class RecordingDiagnosis {
             return output.toString();
         } catch (JSONException invalid) { return ""; }
     }
+
+    // ------------------------------------------------------------------ #413 visible activity
+
+    private long elapsed() { return SystemClock.elapsedRealtime() - started; }
+
+    private int open(String title, String detail, boolean expandable) {
+        int id = stepIds.incrementAndGet();
+        stepStarts.put(id, elapsed());
+        emit(id, Step.RUNNING, title, detail, expandable);
+        return id;
+    }
+
+    private void emit(int id, String state, String title, String detail, boolean expandable) {
+        long begun = stepStarts.getOrDefault(id, elapsed());
+        String shown = detail.length() > DETAIL_LIMIT ? detail.substring(0, DETAIL_LIMIT) + "\n… gekürzt" : detail;
+        view.step(new Step(id, begun, Step.RUNNING.equals(state) ? -1 : elapsed() - begun, title, shown, state, expandable, usedRequests, usedTools));
+    }
+
+    /** A slow audit write costs diagnosis time; it is shown instead of looking like a silent model. */
+    private void auditTiming(String type, long millis) {
+        if (millis < SLOW_AUDIT_MS) return;
+        String title = "Protokoll schreiben dauerte " + seconds(millis) + " · " + type;
+        emit(open(title, "", false), Step.WARNING, title,
+            "Das lokale Diagnoseprotokoll wird vor jedem Schritt dauerhaft gespeichert. Ein langsamer Protokollordner verbraucht die 60 Sekunden der Diagnose.", false);
+    }
+
+    static String toolTitle(String name, String args) {
+        switch (name) {
+            case "vehicle_info": return "Fahrzeuginfos lesen";
+            case "signal_list": return "Signalliste lesen";
+            case "dtc_scan": return "Fehlerspeicher lesen";
+            case TOOL: return "Aufnahme auslesen";
+            case "signal_read":
+                java.util.regex.Matcher read = LIVE_READ_ARGS.matcher(args);
+                return read.matches() ? "Signal lesen · " + read.group(1) : "Signal lesen";
+            default: return "Werkzeug " + name;
+        }
+    }
+
+    /** One line saying what a tool produced; the full result is in the expandable detail. */
+    static String toolSummary(String name, JSONObject local) {
+        String outcome = local.optString("outcome");
+        if (!"ok".equals(outcome)) {
+            String reason = local.optString("reason");
+            return "nicht verfügbar (" + (outcome.isEmpty() ? "unbekannt" : outcome) + (reason.isEmpty() ? "" : ", " + reason) + ")";
+        }
+        switch (name) {
+            case "vehicle_info": {
+                JSONObject advertised = local.optJSONObject("advertised_standard_signals");
+                return advertised != null && advertised.opt("value") instanceof Number
+                    ? advertised.optInt("value") + " Standardsignale gemeldet" : "gelesen";
+            }
+            case "signal_list": {
+                JSONArray signals = local.optJSONArray("signals");
+                return (signals == null ? 0 : signals.length()) + " Signale verfügbar";
+            }
+            case "signal_read": {
+                JSONObject signal = local.optJSONObject("signal");
+                String semantic = signal == null ? "Signal" : signal.optString("semantic", "Signal");
+                Object value = local.opt("value");
+                return value instanceof Number ? semantic + " = " + value + " " + local.optString("unit") : semantic + " ohne Wert";
+            }
+            case "dtc_scan": {
+                int codes = 0;
+                for (String category : new String[]{"stored", "pending"}) {
+                    JSONObject section = local.optJSONObject(category);
+                    JSONArray observations = section == null ? null : section.optJSONArray("observations");
+                    for (int i = 0; observations != null && i < observations.length(); i++) {
+                        JSONObject observation = observations.optJSONObject(i);
+                        JSONArray found = observation == null ? null : observation.optJSONArray("codes");
+                        codes += found == null ? 0 : found.length();
+                    }
+                }
+                return codes == 0 ? "keine Fehlercodes" : codes + " Fehlercodes";
+            }
+            case TOOL: return "Aufnahme gelesen";
+            default: return "fertig";
+        }
+    }
+
+    private static String pretty(JSONObject json) {
+        try { return json.toString(2); } catch (JSONException e) { return json.toString(); }
+    }
+    private static String kib(int bytes) { return bytes < 1024 ? bytes + " B" : String.format(java.util.Locale.GERMANY, "%.1f KiB", bytes / 1024.0); }
+    private static String seconds(long millis) { return String.format(java.util.Locale.GERMANY, "%.1f s", millis / 1000.0); }
 
     private static int size(JSONObject json) { return json.toString().getBytes(StandardCharsets.UTF_8).length; }
     private static JSONObject nativeCall(long handle, String action, String argument) throws JSONException {

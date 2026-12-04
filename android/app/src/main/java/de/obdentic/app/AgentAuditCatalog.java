@@ -150,7 +150,7 @@ public final class AgentAuditCatalog {
     private static JSONObject snapshot(ContentResolver resolver, Uri tree) throws IOException {
         JSONObject files = new JSONObject();
         try {
-            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, AgentAuditStorage.rootId(tree));
             try (Cursor c = resolver.query(children, new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE,
                     DocumentsContract.Document.COLUMN_LAST_MODIFIED}, null, null, null)) {

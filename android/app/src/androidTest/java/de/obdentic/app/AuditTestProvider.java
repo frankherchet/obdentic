@@ -72,7 +72,8 @@ public final class AuditTestProvider extends DocumentsProvider {
     @Override public String createDocument(String parentId, String mimeType, String displayName) throws FileNotFoundException {
         File f = new File(file(parentId), displayName);
         try {
-            if (!f.createNewFile()) throw new FileNotFoundException("exists " + displayName);
+            boolean created = Document.MIME_TYPE_DIR.equals(mimeType) ? f.mkdir() : f.createNewFile();
+            if (!created) throw new FileNotFoundException("exists " + displayName);
         } catch (IOException e) { throw new FileNotFoundException(e.getMessage()); }
         return id(f, root);
     }

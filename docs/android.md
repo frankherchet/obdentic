@@ -988,7 +988,15 @@ die Diagnose startet sofort (#410). Sie bleibt an diese Datei gebunden und
 verbindet sich nicht mit dem Fahrzeug. Ohne berechtigtes ChatGPT-Konto, ohne
 passenden Knowledge-Stand oder ohne beschreibbaren Protokollordner startet
 keine Modellanfrage. Ohne eigenen Protokollordner schreibt die Diagnose ihr
-Protokoll (`obdentic-agent-*.jsonl`) in den Exportordner. Das lokale Replay bleibt ohne Konto und Internet nutzbar.
+Protokoll (`obdentic-agent-*.jsonl`) in den eigenen Unterordner `Diagnoseprotokolle` des Exportordners
+(#412), damit es nicht bei jedem Eintrag alle Aufnahmen durchsuchen muss. Das lokale Replay bleibt ohne Konto und Internet nutzbar.
+
+Während die Diagnose läuft, zeigt der Dialog jeden Schritt als eigene Zeile (REQ-058, #413): jede Anfrage
+an ChatGPT mit Nummer und Größe, jeden Werkzeugaufruf in Klartext mit einzeiligem Ergebnis, den
+gestreamten Antworttext und Protokoll-Schreibvorgänge ab einer Sekunde als Warnung. Ein Tipp auf eine
+Zeile klappt die genaue gesendete Anfrage oder das Werkzeugergebnis auf. Darüber stehen Laufzeit,
+Anfragen (von 4) und Werkzeugaufrufe (von 12); **Verlauf kopieren** legt die ganze Liste in die
+Zwischenablage. Die Anzeige ändert nichts daran, was gesendet oder protokolliert wird.
 
 Der Start ist deine Zustimmung zur Übertragung; es gibt keine Vorschau pro Anfrage.
 Das Protokoll hält jede gesendete Anfrage genau fest. ChatGPT erhält die

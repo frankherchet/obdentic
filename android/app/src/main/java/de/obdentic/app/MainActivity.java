@@ -281,7 +281,7 @@ public class MainActivity extends Activity {
         if(connected)accountButton(c,"Trennen …","Trenne …",s.phase==ChatGptAccount.Phase.DISCONNECTING,s.phase==ChatGptAccount.Phase.IDLE,this::confirmDisconnect);
         LinearLayout audit=card();note(audit,"AGENTENPROTOKOLL",ACCENT);
         String folder=AgentAuditStorage.folder(this),effective=AgentAuditStorage.effectiveFolder(this);
-        smallNote(audit,effective.isEmpty()?"Noch kein Ordner gewählt · ohne eigenen Protokollordner schreibt die Diagnose in den Exportordner":folder.isEmpty()?"Protokolle im Exportordner: "+folderName(effective):"Protokollordner: "+folderName(folder),MUTED);
+        smallNote(audit,effective.isEmpty()?"Noch kein Ordner gewählt · ohne eigenen Protokollordner schreibt die Diagnose in den Unterordner „"+AgentAuditStorage.SUBFOLDER+"“ des Exportordners":folder.isEmpty()?"Protokolle im Exportordner: "+folderName(effective)+"/"+AgentAuditStorage.SUBFOLDER:"Protokollordner: "+folderName(folder),MUTED);
         try{if(!effective.isEmpty()&&AgentAuditSession.storageWarning(this))smallNote(audit,"Warnung: der Protokollspeicher ist zu mehr als 80 % belegt",0xffffca75);}catch(java.io.IOException ignored){/* an unreadable folder is reported when work starts */}
         addButton(audit,"Protokollordner auswählen",this::chooseAuditFolder);
     }

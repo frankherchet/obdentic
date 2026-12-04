@@ -27,7 +27,7 @@ public final class AgentAuditExport {
         Uri tree = AgentAuditStorage.selected(context);
         String wanted = "obdentic-agent-" + sessionId + ".jsonl";
         try {
-            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, AgentAuditStorage.rootId(tree));
             try (Cursor c = context.getContentResolver().query(children, new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
                 if (c == null) throw new IOException("Protokollordner nicht lesbar");
                 while (c.moveToNext()) {
@@ -51,7 +51,7 @@ public final class AgentAuditExport {
             String name = "obdentic-export-" + preview.getString("session_id") + ".jsonl";
             byte[] text = preview.getString("text").getBytes(StandardCharsets.UTF_8);
             AgentAuditCatalog.prepareCreate(context, tree, name);
-            Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, AgentAuditStorage.rootId(tree));
             Uri copy = DocumentsContract.createDocument(context.getContentResolver(), parent, AgentAuditSession.MIME_TYPE, name);
             if (copy == null) throw new IOException("Export konnte nicht angelegt werden");
             AgentAuditCatalog.verify(context, tree);

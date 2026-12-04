@@ -106,15 +106,40 @@ final class AgentAuditAcceptance {
         grant();
     }
 
+    /** #410, #412: without a chosen audit folder the audit goes to its own subfolder of the export folder, never among the recordings. */
     private void exportFallback() throws Exception {
         fresh();
         target.getSharedPreferences("agent-audit", 0).edit().remove("folder").commit();
         RecordingExporter.setFolder(target, tree.toString());
+        android.content.SharedPreferences catalogs = target.getSharedPreferences("agent-audit-catalog", Context.MODE_PRIVATE);
+        android.content.SharedPreferences.Editor forget = catalogs.edit();
+        for (String key : catalogs.getAll().keySet()) if (key.contains(AgentAuditStorage.SUBFOLDER)) forget.remove(key);
+        require(forget.commit(), "earlier subfolder catalogs forgotten");
+        resetCatalogMemory();
+        for (int i = 0; i < 300; i++) create(String.format(java.util.Locale.ROOT, "20261204-%06d-live-auto.jsonl", i));
         AgentAuditSession session = AgentAuditSession.begin(target, metadata());
-        require(exists(sessionFile(session.sessionId())), "#410 audit falls back to the export folder");
+        session.disclosure(true);
         session.finish("success");
+        Uri location = AgentAuditStorage.selected(target);
+        require(AgentAuditStorage.SUBFOLDER.equals(name(location)) && sessionFile(session.sessionId()) == null,
+            "REQ-045.33 audit goes into the export folder's audit subfolder, not between the recordings");
+        List<String[]> audits = children(location);
+        require(audits.size() == 1 && audits.get(0)[1].equals("obdentic-agent-" + session.sessionId() + ".jsonl")
+            && !session.failed(), "REQ-045.33 the audit subfolder holds only the audit, the export folder's 300 files stay outside its catalog");
+        AgentAuditSession second = AgentAuditSession.begin(target, metadata());
+        second.finish("success");
+        require(children(location).size() == 2 && location.equals(AgentAuditStorage.selected(target)), "REQ-045.33 the subfolder is reused, not created again");
+        for (String[] child : children(location)) DocumentsContract.deleteDocument(resolver, document(child[0]));
+        AgentAuditCatalog.remember(target, location);
         RecordingExporter.setFolder(target, "");
         grant();
+    }
+
+    private String name(Uri document) throws Exception {
+        try (Cursor c = resolver.query(document, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            if (c == null || !c.moveToFirst()) throw new AssertionError("no name");
+            return c.getString(0);
+        }
     }
 
     /** REQ-045.1, .2, .3, .10, .14: context, exact request persisted before dispatch, ordered stream, distinct retry identity. */
@@ -790,9 +815,11 @@ final class AgentAuditAcceptance {
     private Uri document(String documentId) { return DocumentsContract.buildDocumentUriUsingTree(tree, documentId); }
     private Uri parent() { return document(DocumentsContract.getTreeDocumentId(tree)); }
 
-    private List<String[]> children() throws Exception {
+    private List<String[]> children() throws Exception { return children(parent()); }
+
+    private List<String[]> children(Uri folder) throws Exception {
         List<String[]> out = new ArrayList<>();
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(folder));
         try (Cursor c = resolver.query(children, new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
             while (c != null && c.moveToNext()) out.add(new String[]{c.getString(0), c.getString(1)});
         }
@@ -800,7 +827,12 @@ final class AgentAuditAcceptance {
     }
 
     private void clear() throws Exception {
-        for (String[] child : children()) DocumentsContract.deleteDocument(resolver, document(child[0]));
+        for (String[] child : children()) {
+            Uri document = document(child[0]);
+            for (String[] nested : AgentAuditStorage.SUBFOLDER.equals(child[1]) ? children(document) : new ArrayList<String[]>())
+                DocumentsContract.deleteDocument(resolver, document(nested[0]));
+            DocumentsContract.deleteDocument(resolver, document);
+        }
         AgentAuditCatalog.remember(target, tree);
     }
 

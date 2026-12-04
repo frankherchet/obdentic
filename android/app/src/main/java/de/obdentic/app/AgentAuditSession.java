@@ -48,6 +48,10 @@ public final class AgentAuditSession {
     private String inFlightTool;
     private String requestTurn, toolTurn, toolRequest;
     private Thread toolThread;
+    /** #413: told after every durable append how long it took, so a slow audit folder is visible while the diagnosis runs. */
+    public interface Observer { void appended(String type, long millis); }
+    private volatile Observer observer;
+    public void observe(Observer observer) { this.observer = observer; }
     private final java.util.HashSet<String> requests = new java.util.HashSet<>(), tools = new java.util.HashSet<>();
 
     private AgentAuditSession(Context context, Uri tree, Uri document, String id) {
@@ -70,7 +74,7 @@ public final class AgentAuditSession {
             if (total >= TOTAL_LIMIT) throw new IOException("Protokollspeicher voll");
             String id = UUID.randomUUID().toString();
             try {
-                Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, AgentAuditStorage.rootId(tree));
                 AgentAuditCatalog.prepareCreate(context, tree, PREFIX + id + ".jsonl");
                 Uri document = DocumentsContract.createDocument(context.getContentResolver(), parent, MIME, PREFIX + id + ".jsonl");
                 if (document == null) throw new IOException("Protokolldatei konnte nicht angelegt werden");
@@ -245,6 +249,7 @@ public final class AgentAuditSession {
     public void append(String type, JSONObject data, String turnId, String requestId, String toolCallId) throws IOException {
         synchronized (LOCK) {
             if (active != this || failed || ended) throw new IOException("Protokoll nicht mehr beschreibbar");
+            long started = SystemClock.elapsedRealtime();
             try {
                 if (!tree.equals(AgentAuditStorage.selected(context))) throw new IOException("Protokollordner wurde geändert");
                 AgentAuditCatalog.verify(context, tree); // REQ-045.30: a third-party change stops every further append
@@ -276,6 +281,8 @@ public final class AgentAuditSession {
                 if (toolThread != null && toolThread != Thread.currentThread()) toolThread.interrupt();
                 throw new IOException("Protokoll konnte nicht dauerhaft gespeichert werden");
             }
+            Observer watching = observer; // outside the try: a display problem never marks the audit failed
+            if (watching != null) watching.appended(type, SystemClock.elapsedRealtime() - started);
         }
     }
     /** Expire only whole, structurally verified completed sessions; never the active file. */
@@ -289,7 +296,7 @@ public final class AgentAuditSession {
             java.util.ArrayList<Uri> candidates = new java.util.ArrayList<>();
             java.util.ArrayList<String> ids = new java.util.ArrayList<>();
             try {
-                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, AgentAuditStorage.rootId(tree));
                 try (Cursor c = resolver.query(children, new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
                     if (c == null) throw new IOException("Protokollordner nicht lesbar");
                     while (c.moveToNext()) {
@@ -371,11 +378,11 @@ public final class AgentAuditSession {
     /** Includes active and incomplete audit files; an unknown provider size fails closed. */
     private static long bytes(ContentResolver resolver, Uri tree) throws IOException {
         try {
-            Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, AgentAuditStorage.rootId(tree));
             try (Cursor cursor = resolver.query(root, new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
                 if (cursor == null || !cursor.moveToFirst()) throw new IOException("Protokollordner fehlt");
             }
-            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, AgentAuditStorage.rootId(tree));
             long total = 0;
             try (Cursor cursor = resolver.query(children, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
                 if (cursor == null) throw new IOException("Protokollordner nicht lesbar");
