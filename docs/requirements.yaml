@@ -1776,3 +1776,24 @@ requirements:
         text: "Failure condition a local audit write takes one second or longer → back on track: The slow write appears as its own warning line with its duration, so time lost to the audit folder is distinguishable from a slow model or network."
       - id: REQ-058.4
         text: "Normal flow: The dialog shows the elapsed time, the remaining time of the diagnosis deadline once that deadline runs (live: from the start; recording: from the first model request, before that it says so), and the model requests (of 4) and tool calls (of 12) used so far; after the end every still-running line reads as stopped, the outcome stays below the list, and the whole list can be copied as text."
+
+  - id: REQ-059
+    title: Run the ChatGPT diagnosis in its own full-screen agent window
+    type: functional
+    priority: should
+    status: accepted
+    source: "Owner request 2026-12-04 (#418): terminal-style window instead of a popup; keeps running in the background"
+    depends_on: [REQ-050, REQ-051, REQ-058]
+    description: >
+      The diagnosis runs in a full-screen window styled like a terminal or coding-agent CLI instead of a popup.
+      The run itself lives in the app, not in the window: the window can be left and reopened while the run goes on.
+      Display and lifecycle only; what is sent, allowed and audited stays as in REQ-045, REQ-050 and REQ-051.
+    acceptance:
+      - id: REQ-059.1
+        text: "Normal flow: One tap on the diagnosis button opens a full-screen agent window and starts the diagnosis; the window shows the activity of REQ-058 (one line per request and tool call, expandable details, streamed text, budgets) without any text input."
+      - id: REQ-059.2
+        text: "Normal flow: Leaving the window (Schließen, back, home, another app, screen off) does not stop the diagnosis. Reopening it, from the start button or the Diagnose tab, shows every earlier step and continues with live updates."
+      - id: REQ-059.3
+        text: "Failure condition a diagnosis is already running when another start is requested → back on track: No second diagnosis starts; the request opens the running one."
+      - id: REQ-059.4
+        text: "Normal flow: Only Abbrechen in the window stops a running diagnosis. After the end the window shows the outcome, the finding and its evidence below the steps; the whole list can be copied as text."

@@ -991,12 +991,15 @@ keine Modellanfrage. Ohne eigenen Protokollordner schreibt die Diagnose ihr
 Protokoll (`obdentic-agent-*.jsonl`) in den eigenen Unterordner `Diagnoseprotokolle` des Exportordners
 (#412), damit es nicht bei jedem Eintrag alle Aufnahmen durchsuchen muss. Das lokale Replay bleibt ohne Konto und Internet nutzbar.
 
-Während die Diagnose läuft, zeigt der Dialog jeden Schritt als eigene Zeile (REQ-058, #413): jede Anfrage
-an ChatGPT mit Nummer und Größe, jeden Werkzeugaufruf in Klartext mit einzeiligem Ergebnis, den
-gestreamten Antworttext und Protokoll-Schreibvorgänge ab einer Sekunde als Warnung. Ein Tipp auf eine
-Zeile klappt die genaue gesendete Anfrage oder das Werkzeugergebnis auf. Darüber stehen Laufzeit,
-Anfragen (von 4) und Werkzeugaufrufe (von 12); **Verlauf kopieren** legt die ganze Liste in die
-Zwischenablage. Die Anzeige ändert nichts daran, was gesendet oder protokolliert wird.
+Die Diagnose läuft in einem eigenen Vollbild-Fenster im Terminal-Stil (REQ-059, #418) und zeigt jeden
+Schritt als eigene Zeile (REQ-058, #413): jede Anfrage an ChatGPT mit Nummer und Größe, jeden
+Werkzeugaufruf in Klartext mit einzeiligem Ergebnis, den gestreamten Antworttext und
+Protokoll-Schreibvorgänge ab einer Sekunde als Warnung. Ein Tipp auf eine Zeile klappt die genaue
+gesendete Anfrage oder das Werkzeugergebnis auf. Oben stehen Laufzeit, Restzeit, Anfragen (von 50) und
+Werkzeugaufrufe (von 100); **Kopieren** legt die ganze Liste in die Zwischenablage. **Schließen**,
+Zurück, Home oder Bildschirm aus beenden die Diagnose nicht; der Startknopf oder die Diagnose-Karte
+öffnet das Fenster mit dem ganzen Verlauf wieder. Nur **Abbrechen** stoppt sie, und solange eine
+Diagnose läuft, startet keine zweite. Die Anzeige ändert nichts daran, was gesendet oder protokolliert wird.
 
 Der Start ist deine Zustimmung zur Übertragung; es gibt keine Vorschau pro Anfrage.
 Das Protokoll hält jede gesendete Anfrage genau fest. ChatGPT erhält die
