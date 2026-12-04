@@ -1001,12 +1001,15 @@ Zwischenablage. Die Anzeige ändert nichts daran, was gesendet oder protokollier
 Der Start ist deine Zustimmung zur Übertragung; es gibt keine Vorschau pro Anfrage.
 Das Protokoll hält jede gesendete Anfrage genau fest. ChatGPT erhält die
 feste Aufgabe „Prüfe mein Auto“ und ausgewählte strukturierte Fakten, keine vollständige Aufnahme,
-Rohdaten, Fahrzeugkennungen oder Modelltexte aus vorherigen Antworten.
+Rohdaten, Fahrzeugkennungen oder Modelltexte aus vorherigen Antworten. Jede Folgeanfrage
+enthält den bisherigen Verlauf (#416): die früheren, geprüften Werkzeugaufrufe mit ihren
+Ergebnissen in derselben geschlossenen Faktenform, danach die aktuellen Fakten. So arbeitet
+ChatGPT in mehreren Schritten, statt denselben Aufruf zu wiederholen; eine Antwort darf mehrere Aufrufe enthalten.
 Belegnummern werden nur auf dem Gerät zur Ereigniszeile der Aufnahme aufgelöst.
 Ist eine Anfrage größer als 128 KiB, endet die Diagnose, ohne sie zu senden.
 
-Der Lauf endet nach höchstens vier Modellanfragen, zwölf Werkzeugvorschlägen
-oder 60 Sekunden ab der ersten Anfrage. Du kannst vorher abbrechen. Bei
+Der Lauf endet nach höchstens 50 Modellanfragen, 100 Werkzeugvorschlägen
+oder 30 Minuten ab der ersten Anfrage (#416). Du kannst vorher abbrechen. Bei
 Verbindungsfehlern, unvollständiger Antwort oder Nutzungslimit wird nicht
 automatisch wiederholt. Die lokale Prüfung kann das Audit ohne Modell oder
 Fahrzeug nachvollziehen. `SharedDiagnosisRunner` prüft die Aufnahme-Diagnose
@@ -1016,13 +1019,15 @@ mit der synthetischen EGR/MAF-Aufnahme ohne Cloud- oder Fahrzeugzugriff.
 
 Tippe unter **Diagnose** auf **Live-Diagnose starten**; die Diagnose startet
 sofort, im Stand wie während der Fahrt (#410). Bei einem Verbindungswechsel endet
-sie und startet nicht automatisch neu. Ein laufender Diagnoseauftrag oder eine Smart-Analyse wird
-nicht unterbrochen; versuche es danach erneut.
+sie und startet nicht automatisch neu. Läuft beim Start ein Diagnoseauftrag oder eine Smart-Analyse,
+startet sie nicht; versuche es danach erneut. Startet während der Diagnose ein anderer Auftrag,
+erhält ChatGPT für den betroffenen Lesevorgang das Ergebnis „busy“ und kann später erneut lesen.
 
 Die App liest nur verfügbare Messwerte und Fehlercodes. Sie ändert keine
 Diagnosesitzung und löscht keine Fehler. Der Start ist die Zustimmung zur
-Übertragung; es gibt keine Vorschau pro Anfrage. Die Grenzen sind 60 Sekunden ab Diagnosestart,
-vier Modellanfragen, zwölf Werkzeugvorschläge und 128 KiB pro Anfrage; wenn
+Übertragung; es gibt keine Vorschau pro Anfrage. Die Grenzen sind 30 Minuten ab Diagnosestart,
+50 Modellanfragen, 100 Werkzeugvorschläge (davon höchstens 100 Messwertabfragen und ein Fehlerspeicher-Scan)
+und 128 KiB pro Anfrage; wenn
 eine Grenze der Live-Verbindung früher greift, gilt diese. Ein Abbruch stoppt
 sofort weitere Anfragen; ein bereits begonnener Austausch darf noch innerhalb
 seiner normalen Zeitgrenze enden.

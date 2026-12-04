@@ -52,7 +52,7 @@ final class RecordingDiagnosisAcceptance {
             this.status = status; this.finding = finding; this.evidence = evidence; finished.countDown();
         }
         void expect(String expected) throws InterruptedException {
-            require(finished.await(25, TimeUnit.SECONDS), "diagnosis did not finish: " + expected);
+            require(finished.await(120, TimeUnit.SECONDS), "diagnosis did not finish: " + expected); // the cap tests run 50 requests or 101 calls
             require(expected.equals(status), "expected " + expected + ", got " + status);
         }
     }
@@ -117,6 +117,19 @@ final class RecordingDiagnosisAcceptance {
             require(line > 1 && line <= lines.size() && "action".equals(new JSONObject(lines.get(line - 1)).optString("type")), "local evidence refers to a recording action");
         }
 
+        // REQ-050.15: the follow-up carries the validated earlier call and its closed result, never the model's text.
+        JSONArray followUp = new JSONObject(offline.requests.get(1)).getJSONArray("input");
+        JSONObject earlierCall = null, earlierResult = null;
+        for (int i = 0; i < followUp.length(); i++) {
+            JSONObject item = followUp.getJSONObject(i);
+            if ("function_call".equals(item.optString("type"))) earlierCall = item;
+            if ("function_call_output".equals(item.optString("type"))) earlierResult = item;
+        }
+        require(earlierCall != null && "recording_inspect".equals(earlierCall.getString("name")) && earlierResult != null
+            && earlierCall.getString("call_id").equals(earlierResult.getString("call_id"))
+            && new JSONObject(earlierResult.getString("output")).has("facts") && !offline.requests.get(1).contains(FOREIGN),
+            "REQ-050.15 the conversation holds the earlier call and its result, without model text");
+
         JSONArray transcript = audit.read("completed");
         assertDisclosure(transcript, offline.requests.size());
         ArrayList<String> auditedRequests = new ArrayList<>();
@@ -144,12 +157,12 @@ final class RecordingDiagnosisAcceptance {
         }
 
         // REQ-058.1/.2/.4: the completed run shows each request and tool call as one line with expandable detail.
-        RecordingDiagnosis.Step firstRequest = replay.done("Anfrage 1 von 4 an ChatGPT");
+        RecordingDiagnosis.Step firstRequest = replay.done("Anfrage 1 von " + RecordingDiagnosis.REQUESTS + " an ChatGPT");
         require(firstRequest.expandable && firstRequest.detail.contains("\"recording_inspect\"") && firstRequest.detail.contains("\"synthetic-recording-diagnosis\""),
             "REQ-058.1 a request line holds the exact request that was sent");
         RecordingDiagnosis.Step preflightLine = replay.steps.stream().filter(s -> s.title.startsWith("Aufnahme auslesen")
             && RecordingDiagnosis.Step.DONE.equals(s.state)).findFirst().orElseThrow(() -> new AssertionError("no preflight line"));
-        require(preflightLine.remainingMs == -1 && firstRequest.remainingMs > 0 && firstRequest.remainingMs <= 60_000,
+        require(preflightLine.remainingMs == -1 && firstRequest.remainingMs > 0 && firstRequest.remainingMs <= 30 * 60_000,
             "REQ-058.4 the remaining time starts with the first request, not with the dialog");
         RecordingDiagnosis.Step inspect = replay.done("Aufnahme auslesen");
         require(inspect.title.contains("Aufnahme gelesen") && inspect.expandable && inspect.detail.contains("\"outcome\""), "REQ-058.1 tool line with one-line result and full detail");
@@ -228,9 +241,10 @@ final class RecordingDiagnosisAcceptance {
         Model repeated = new Model(RecordingDiagnosisAcceptance::tool);
         Result capped = execute(context, source, repeated, false, new Result(0));
         capped.expect("request_limit");
-        require(repeated.requests.size() == 4 && capped.steps.stream().anyMatch(s -> s.title.startsWith("Anfrage 4 von 4")) && capped.finding.isEmpty(), "four attempts and no fabricated result");
+        int cap = RecordingDiagnosis.REQUESTS;
+        require(repeated.requests.size() == cap && capped.steps.stream().anyMatch(s -> s.title.startsWith("Anfrage " + cap + " von " + cap)) && capped.finding.isEmpty(), "REQ-050.3 request cap and no fabricated result");
         Model tooMany = new Model((body, index, events) -> {
-            JSONObject[] items = new JSONObject[13];
+            JSONObject[] items = new JSONObject[RecordingDiagnosis.PROPOSALS + 1];
             for (int i = 0; i < items.length; i++) items[i] = call("recording_inspect", "{}");
             complete(events, items);
         });
@@ -312,8 +326,14 @@ final class RecordingDiagnosisAcceptance {
     private static void tool(String body, int index, Consumer<JSONObject> events) throws Exception {
         complete(events, call("recording_inspect", "{}"));
     }
+    /** The current facts: the last user message of the conversation (REQ-050.15). */
     private static JSONArray requestFacts(String body) throws Exception {
-        return new JSONObject(new JSONObject(body).getJSONArray("input").getJSONObject(1).getString("content")).getJSONArray("facts");
+        JSONArray input = new JSONObject(body).getJSONArray("input");
+        for (int i = input.length() - 1; i >= 0; i--) {
+            JSONObject item = input.getJSONObject(i);
+            if ("user".equals(item.optString("role")) && item.optString("content").startsWith("{")) return new JSONObject(item.getString("content")).getJSONArray("facts");
+        }
+        throw new AssertionError("no facts in request");
     }
     private static JSONObject call(String name, String args) throws Exception {
         return new JSONObject().put("type", "function_call").put("namespace", "recording").put("name", name).put("arguments", args);

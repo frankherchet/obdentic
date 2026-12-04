@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     mobile::execute_nonblocking,
-    semantic_tools::{Diagnosis, DIAGNOSIS_LIMIT},
+    semantic_tools::{Diagnosis, MAX_SIGNAL_READS},
 };
 use std::{fs, path::PathBuf};
 
@@ -463,7 +463,7 @@ fn req_041_5_a_read_outside_the_active_session_target_is_refused_without_ending_
 
 #[test]
 // REQ-041.6
-fn req_041_6_one_diagnosis_has_20_reads_one_scan_60_seconds_and_cancellation() {
+fn req_041_6_one_diagnosis_has_max_reads_one_scan_time_limit_and_cancellation() {
     let (mut core, state) = ready();
     let rpm = id_of(&list(&mut core), "engine.rpm");
     let none = call(&mut core, json!({"tool":"dtc_scan"}));
@@ -471,7 +471,7 @@ fn req_041_6_one_diagnosis_has_20_reads_one_scan_60_seconds_and_cancellation() {
     assert!(commands(&state).is_empty());
 
     begin(&mut core);
-    for _ in 0..20 {
+    for _ in 0..MAX_SIGNAL_READS {
         assert_eq!(read(&mut core, &rpm)["outcome"], "ok");
     }
     clear_commands(&state);
@@ -486,11 +486,9 @@ fn req_041_6_one_diagnosis_has_20_reads_one_scan_60_seconds_and_cancellation() {
     assert_eq!(second["reason"], "dtc_limit");
     assert!(commands(&state).is_empty());
 
-    // After 60 s from the start no further live work starts.
+    // After the time limit no further live work starts.
     begin(&mut core);
-    core.assistant.diagnosis = Some(Diagnosis::start(
-        Instant::now() - DIAGNOSIS_LIMIT - Duration::from_secs(1),
-    ));
+    core.assistant.diagnosis = Some(Diagnosis::ending(Instant::now()));
     let late = read(&mut core, &rpm);
     assert_eq!(late["outcome"], "budget_exhausted", "{late}");
     assert_eq!(late["reason"], "time_limit");

@@ -18,12 +18,12 @@ use serde_json::{json, Map, Value};
 
 /// Version of the tool names, argument schemas and result vocabulary below.
 pub const INTERFACE_VERSION: u32 = 1;
-/// REQ-041.6: live signal reads one diagnosis may start.
-pub const MAX_SIGNAL_READS: u32 = 20;
+/// REQ-041.6: live signal reads one diagnosis may start (#416: an agent conversation reads in several steps).
+pub const MAX_SIGNAL_READS: u32 = 100;
 /// REQ-041.6: DTC scans (stored and pending together) one diagnosis may start.
 pub const MAX_DTC_SCANS: u32 = 1;
-/// REQ-041.6: no new live work starts this long after the diagnosis began.
-pub const DIAGNOSIS_LIMIT: Duration = Duration::from_secs(60);
+/// REQ-041.6: no new live work starts this long after the diagnosis began (#416: 30 minutes).
+pub const DIAGNOSIS_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Age from which a known value is reported as stale, the same 10 s the Live tab uses.
 pub const STALE_AFTER: Duration = Duration::from_secs(10);
 
@@ -431,15 +431,21 @@ impl Stop {
 /// The budget of one diagnosis. The clock is an argument, so tests do not sleep.
 #[derive(Debug, Clone)]
 pub struct Diagnosis {
-    started: Instant,
+    /// Stored as the end rather than the start: a past start 30 minutes back may not exist right after boot.
+    deadline: Instant,
     reads: u32,
     dtc_scans: u32,
 }
 
 impl Diagnosis {
     pub fn start(now: Instant) -> Self {
+        Self::ending(now + DIAGNOSIS_LIMIT)
+    }
+
+    /// A diagnosis whose time limit is reached at `deadline`; tests use a deadline in the past.
+    pub fn ending(deadline: Instant) -> Self {
         Self {
-            started: now,
+            deadline,
             reads: 0,
             dtc_scans: 0,
         }
@@ -449,7 +455,7 @@ impl Diagnosis {
     pub fn check(&self, now: Instant, cancel: &CancelHandle) -> Result<(), Stop> {
         if cancel.is_cancelled() {
             Err(Stop::Cancelled)
-        } else if now.saturating_duration_since(self.started) >= DIAGNOSIS_LIMIT {
+        } else if now >= self.deadline {
             Err(Stop::TimeLimit)
         } else {
             Ok(())
@@ -736,7 +742,7 @@ mod tests {
 
     #[test]
     // REQ-041.6
-    fn req_041_6_budget_allows_twenty_reads_one_scan_and_sixty_seconds() {
+    fn req_041_6_budget_allows_hundred_reads_one_scan_and_thirty_minutes() {
         let cancel = CancelHandle::default();
         let start = Instant::now();
         let mut diagnosis = Diagnosis::start(start);
@@ -752,7 +758,7 @@ mod tests {
 
         let mut late = Diagnosis::start(start);
         assert_eq!(
-            late.admit_read(start + Duration::from_millis(59_999), &cancel),
+            late.admit_read(start + DIAGNOSIS_LIMIT - Duration::from_millis(1), &cancel),
             Ok(())
         );
         assert_eq!(
