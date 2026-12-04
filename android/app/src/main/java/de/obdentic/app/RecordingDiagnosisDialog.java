@@ -204,8 +204,8 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
     private void updateBudget() {
         long now = SystemClock.elapsedRealtime(), elapsed = shownAt == 0 ? 0 : (now - shownAt) / 1000;
         String left = deadlineAt == 0 ? "Zeitlimit ab der ersten Anfrage" : "noch " + Math.max(0, (deadlineAt - now + 999) / 1000) + " s";
-        budget.setText(String.format(Locale.GERMANY, "Laufzeit %d s · %s · Anfragen %d / 4 · Werkzeuge %d / 12",
-            elapsed, left, requests, tools) + (done ? " · beendet" : ""));
+        budget.setText(String.format(Locale.GERMANY, "Laufzeit %d s · %s · Anfragen %d / %d · Werkzeuge %d / %d",
+            elapsed, left, requests, RecordingDiagnosis.REQUESTS, tools, RecordingDiagnosis.PROPOSALS) + (done ? " · beendet" : ""));
     }
 
     private void copy() {

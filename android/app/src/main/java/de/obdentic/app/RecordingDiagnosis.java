@@ -19,11 +19,15 @@ public final class RecordingDiagnosis {
     /** The fixed task sent to the model; the user starts it with one tap (#410). */
     public static final String QUESTION = "Prüfe mein Auto";
     private static final String TOOL = "recording_inspect";
-    private static final int REQUESTS = 4, PROPOSALS = 12, BYTES = 128 * 1024;
+    /** #416: an agent conversation needs room for several steps; owner decision 2026-12-04 (30 min, 50 requests, 100 tool calls). */
+    static final int REQUESTS = 50, PROPOSALS = 100;
+    private static final int BYTES = 128 * 1024;
+    /** Provider correlation ids are echoed only in this closed shape (REQ-050.14). */
+    private static final java.util.regex.Pattern CALL_ID = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{1,64}");
     private static final java.util.regex.Pattern EMPTY_OBJECT = java.util.regex.Pattern.compile("[ \\t\\r\\n]*\\{[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
     private static final java.util.regex.Pattern LIVE_READ_ARGS = java.util.regex.Pattern.compile(
         "[ \\t\\r\\n]*\\{[ \\t\\r\\n]*\"signal\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\"(signal[1-9][0-9]{0,5})\"[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
-    private static final long TIME_MS = 60_000;
+    private static final long TIME_MS = 30 * 60_000;
 
     /** #413: an audit append at least this slow is shown as its own warning line. */
     static final long SLOW_AUDIT_MS = 1_000;
@@ -39,7 +43,7 @@ public final class RecordingDiagnosis {
         public final String title, detail, state;
         /** Expandable details stay collapsed until tapped; streamed model text is always shown. */
         public final boolean expandable;
-        /** Model requests and tool proposals used so far, out of 4 and 12. */
+        /** Model requests and tool proposals used so far, out of {@link #REQUESTS} and {@link #PROPOSALS}. */
         public final int requests, tools;
         /** Milliseconds left of the diagnosis deadline, or -1 before the deadline has started (recording: first request). */
         public final long remainingMs;
@@ -137,9 +141,16 @@ public final class RecordingDiagnosis {
             throw failure("timeout");
         }
         if (live != null) {
-            String gate = live.gate();
+            String gate = liveGate();
             if (gate != null) { stop(gate); throw failure(gate); }
         } else if (source == null || !source.isFile()) throw failure("recording_unavailable");
+    }
+
+    /** #416: once the diagnosis owns the session, another job running is a tool result ("busy"), not the end of the diagnosis. */
+    private volatile boolean liveBegun;
+    private String liveGate() {
+        String gate = live.gate();
+        return liveBegun && "busy".equals(gate) ? null : gate;
     }
 
     private void run() {
@@ -154,12 +165,13 @@ public final class RecordingDiagnosis {
                 timer.schedule(() -> stop("timeout"), timeMs, TimeUnit.MILLISECONDS);
                 timer.scheduleAtFixedRate(() -> {
                     if (stop.get() != null) return;
-                    String gate = live.gate();
+                    String gate = liveGate();
                     if (gate != null) stop(gate);
                 }, 0, 100, TimeUnit.MILLISECONDS);
                 int session = open("Live-Sitzung prüfen", "", false);
                 check();
                 JSONObject metadata = live.begin(deadline);
+                liveBegun = true;
                 check();
                 audit = AgentAuditSession.begin(context, new JSONObject()
                     .put("runtime_version", "live-diagnosis-v1")
@@ -256,10 +268,12 @@ public final class RecordingDiagnosis {
         JSONObject sharing = live == null ? facts.wire : liveFacts.wire();
         int proposals = 0;
         boolean disclosed = false;
+        // #416: the conversation so far, as validated function calls and their closed results; never model text (REQ-050.14)
+        final JSONArray history = new JSONArray();
         for (int attempt = 1; attempt <= REQUESTS; attempt++) {
             check();
             if (live != null) sharing = liveFacts.wire();
-            JSONObject request = request(hasFacts, sharing);
+            JSONObject request = request(history, hasFacts, sharing);
             String requestTitle = "Anfrage " + attempt + " von " + REQUESTS + " an ChatGPT · " + kib(size(request));
             if (size(request) > requestBytes) {
                 emit(open(requestTitle, "", false), Step.FAILED, requestTitle + " · größer als " + kib(requestBytes) + ", nicht gesendet", "", false);
@@ -289,7 +303,7 @@ public final class RecordingDiagnosis {
                         check();
                         model.stream(json, deadline, () -> {
                             check();
-                            if (live != null && !liveRequestStillCurrent(approvedRequest, approvedHasFacts))
+                            if (live != null && !liveRequestStillCurrent(approvedRequest, history, approvedHasFacts))
                                 throw failure("evidence_changed");
                         }, sent, event -> {
                             try {
@@ -356,6 +370,7 @@ public final class RecordingDiagnosis {
                     final AgentAuditSession.ToolResult[] result = new AgentAuditSession.ToolResult[1];
                     final AtomicReference<String> toolFailure = new AtomicReference<>();
                     final int toolStep = open(toolTitle(name, args), "Argumente: " + args, true);
+                    final int factsBefore = live == null ? 0 : liveFacts.factCount(), outcomesBefore = live == null ? 0 : liveFacts.outcomeCount();
                     try {
                         audit.runTool("turn1", requestId, "proposal" + proposals, name, args, allowed,
                             allowed ? (live == null ? "recording_only" : "live_read_only") : "tool_refused", () -> {
@@ -381,9 +396,14 @@ public final class RecordingDiagnosis {
                                 }
                             });
                     } catch (IOException e) {
-                        emit(toolStep, Step.FAILED, toolTitle(name, args) + " · " + (toolFailure.get() == null ? "fehlgeschlagen" : toolFailure.get()), "Argumente: " + args, true);
-                        if (toolFailure.get() != null && !audit.failed()) throw failure(toolFailure.get());
-                        throw e;
+                        if (live != null && "busy".equals(toolFailure.get()) && !audit.failed()) {
+                            // #416: another job holds the adapter; the model learns it and may wait or read later
+                            result[0] = new AgentAuditSession.ToolResult(new JSONObject().put("tool", name).put("outcome", "busy"), null, null);
+                        } else {
+                            emit(toolStep, Step.FAILED, toolTitle(name, args) + " · " + (toolFailure.get() == null ? "fehlgeschlagen" : toolFailure.get()), "Argumente: " + args, true);
+                            if (toolFailure.get() != null && !audit.failed()) throw failure(toolFailure.get());
+                            throw e;
+                        }
                     }
                     if (!allowed) {
                         emit(toolStep, Step.FAILED, toolTitle(name, args) + " · abgelehnt, nicht erlaubt", "Argumente: " + args, true);
@@ -403,6 +423,12 @@ public final class RecordingDiagnosis {
                         }
                         liveFacts.add(name, result[0]);
                     }
+                    String callId = item.optString("call_id");
+                    if (!CALL_ID.matcher(callId).matches()) callId = "call" + proposals;
+                    history.put(new JSONObject().put("type", "function_call").put("call_id", callId).put("namespace", namespace)
+                        .put("name", name).put("arguments", args));
+                    history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
+                        .put("output", (live == null ? facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
                     called = true;
                 } else if ("message".equals(item.optString("type"))) {
                     JSONArray parts = item.optJSONArray("content");
@@ -424,11 +450,9 @@ public final class RecordingDiagnosis {
         return "request_limit";
     }
 
-    private JSONObject request(boolean hasFacts, JSONObject sharing) throws JSONException {
-        if (live != null) return liveRequest(hasFacts, sharing);
-        JSONArray input = new JSONArray().put(new JSONObject().put("role", "user").put("content", QUESTION));
-        // A fresh stateless request avoids sending provider-supplied strings, reasoning items or hidden context.
-        if (hasFacts) input.put(new JSONObject().put("role", "user").put("content", sharing.toString()));
+    private JSONObject request(JSONArray history, boolean hasFacts, JSONObject sharing) throws JSONException {
+        if (live != null) return liveRequest(history, hasFacts, sharing);
+        JSONArray input = conversation(history, hasFacts, sharing);
         JSONObject toolSchema = new JSONObject().put("type", "object").put("properties", new JSONObject())
             .put("required", new JSONArray()).put("additionalProperties", false);
         JSONObject tool = new JSONObject().put("type", "function").put("name", TOOL).put("strict", true)
@@ -436,9 +460,20 @@ public final class RecordingDiagnosis {
         JSONObject namespace = new JSONObject().put("type", "namespace").put("name", "recording")
             .put("description", "Read the selected saved recording.").put("tools", new JSONArray().put(tool));
         return new JSONObject().put("model", model.model()).put("store", false).put("stream", true)
-            .put("parallel_tool_calls", false).put("tool_choice", hasFacts ? "auto" : "required")
+            .put("parallel_tool_calls", true).put("tool_choice", hasFacts ? "auto" : "required")
             .put("tools", new JSONArray().put(namespace)).put("input", input)
-            .put("instructions", "Antworte auf Deutsch. Rufe recording_inspect auf, wenn keine strukturierten Aufnahmefakten vorliegen. Verwende nur diese Fakten. Antworte danach mit einem JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste referenzierter Belegnummern). Unterscheide Messung und Schlussfolgerung. Unbekannte Werte sind keine Nullmessung und kein Beweis für einen gesunden Zustand. Kennzeichne alte Werte. Erfinde keine Messungen oder Belegnummern.");
+            .put("instructions", "Antworte auf Deutsch. Rufe recording_inspect einmal auf, wenn noch keine Aufnahmefakten vorliegen; frühere Aufrufe und ihre Ergebnisse stehen im Verlauf. Verwende nur diese Fakten. Antworte danach mit einem JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste referenzierter Belegnummern). Unterscheide Messung und Schlussfolgerung. Unbekannte Werte sind keine Nullmessung und kein Beweis für einen gesunden Zustand. Kennzeichne alte Werte. Erfinde keine Messungen oder Belegnummern.");
+    }
+
+    /**
+     * The fixed task, then each earlier validated call with its closed result, then the current facts with their freshness.
+     * Provider text, reasoning and invalid arguments never enter a later request (REQ-050.14).
+     */
+    private static JSONArray conversation(JSONArray history, boolean hasFacts, JSONObject sharing) throws JSONException {
+        JSONArray input = new JSONArray().put(new JSONObject().put("role", "user").put("content", QUESTION));
+        for (int i = 0; i < history.length(); i++) input.put(history.get(i));
+        if (hasFacts) input.put(new JSONObject().put("role", "user").put("content", sharing.toString()));
+        return input;
     }
 
     private boolean validLiveCall(String name, String args) {
@@ -448,15 +483,15 @@ public final class RecordingDiagnosis {
         return LIVE_READ_ARGS.matcher(args).matches();
     }
 
-    private boolean liveRequestStillCurrent(String approved, boolean hasFacts) {
+    private boolean liveRequestStillCurrent(String approved, JSONArray history, boolean hasFacts) {
         try {
-            return approved.equals(request(hasFacts, liveFacts.wire()).toString());
+            return approved.equals(request(history, hasFacts, liveFacts.wire()).toString());
         } catch (JSONException e) {
             return false;
         }
     }
 
-    private JSONObject liveRequest(boolean hasFacts, JSONObject sharing) throws JSONException {
+    private JSONObject liveRequest(JSONArray history, boolean hasFacts, JSONObject sharing) throws JSONException {
         JSONArray tools = new JSONArray();
         for (String name : new String[]{"vehicle_info", "signal_list", "signal_read", "dtc_scan"}) {
             boolean read = "signal_read".equals(name);
@@ -471,13 +506,12 @@ public final class RecordingDiagnosis {
                 .put("parameters", new JSONObject().put("type", "object").put("properties", properties)
                     .put("required", required).put("additionalProperties", false)));
         }
-        JSONArray input = new JSONArray().put(new JSONObject().put("role", "user").put("content", QUESTION));
-        if (hasFacts) input.put(new JSONObject().put("role", "user").put("content", sharing.toString()));
+        JSONArray input = conversation(history, hasFacts, sharing);
         return new JSONObject().put("model", model.model()).put("store", false).put("stream", true)
-            .put("parallel_tool_calls", false).put("tool_choice", hasFacts ? "auto" : "required")
+            .put("parallel_tool_calls", true).put("tool_choice", hasFacts ? "auto" : "required")
             .put("tools", new JSONArray().put(new JSONObject().put("type", "namespace").put("name", "live")
                 .put("description", "Read the current session without mutation.").put("tools", tools)))
-            .put("input", input).put("instructions", "Antworte auf Deutsch. Nutze nur die angezeigten Fakten. Gib ein JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste der Belegnummern) zurück. Unterscheide Messung und Schlussfolgerung; unbekannte oder alte Werte beweisen keinen gesunden Zustand. Erfinde keine Belege.");
+            .put("input", input).put("instructions", "Antworte auf Deutsch. Du arbeitest in mehreren Schritten; deine früheren Aufrufe und ihre Ergebnisse stehen im Verlauf, rufe ein Werkzeug nicht erneut auf, dessen Ergebnis schon vorliegt. Üblich: vehicle_info und signal_list je einmal, dann gezielt mehrere signal_read in einer Antwort, dann dtc_scan einmal. Liefert ein Werkzeug busy, lies später erneut. Nutze nur die Fakten aus dem Verlauf. Gib zum Schluss ein JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste der Belegnummern) zurück. Unterscheide Messung und Schlussfolgerung; unbekannte oder alte Werte beweisen keinen gesunden Zustand. Erfinde keine Belege.");
     }
 
     private static String formatFinding(String text, JSONObject shared) {

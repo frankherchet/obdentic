@@ -74,6 +74,7 @@ final class LiveDiagnosisAcceptance {
             rejectsAmbiguousArguments(context, service, link);
             limits(context, service, link);
             busy(context, service, link);
+            busyDuringDiagnosis(context, service, link);
             stopDuringRead(context, service, link, audit, false);
             stopDuringRead(context, service, link, audit, true);
             providerFailures(context, service, link, audit);
@@ -212,7 +213,7 @@ final class LiveDiagnosisAcceptance {
         require(read.title.contains("engine.maf = 10") && read.expandable && read.detail.contains("\"outcome\""), "REQ-058.1 signal read line names the value; detail holds the result");
         require(view.steps.stream().anyMatch(s -> s.title.startsWith("Signal lesen · signal999") && RecordingDiagnosis.Step.FAILED.equals(s.state)), "REQ-058.1 an unknown signal is a failed line, not hidden");
         RecordingDiagnosis.Step last = view.steps.get(view.steps.size() - 1);
-        require(view.steps.stream().anyMatch(s -> s.title.startsWith("Anfrage 3 von 4")) && last.requests == 3 && last.tools == 3, "REQ-058.4 requests and tool calls are counted");
+        require(view.steps.stream().anyMatch(s -> s.title.startsWith("Anfrage 3 von " + RecordingDiagnosis.REQUESTS)) && last.requests == 3 && last.tools == 3, "REQ-058.4 requests and tool calls are counted");
         for (int i = 0; i < view.evidence.length(); i++) {
             JSONObject evidence = view.evidence.getJSONObject(i).getJSONObject("capture");
             try (RandomAccessFile capture = new RandomAccessFile(new File(context.getFilesDir(), "recordings/" + evidence.getString("recording_ref")), "r")) {
@@ -255,7 +256,7 @@ final class LiveDiagnosisAcceptance {
         require(count(link, "03") == scans, "non-JSON whitespace does not admit a DTC scan");
     }
 
-    // REQ-051.2: reject oversized preview and stop after four requests or twelve proposals, whichever comes first.
+    // REQ-051.2: reject an oversized request and stop at the request cap or the tool-call cap, whichever comes first.
     private static void limits(Context context, ObdService service, SharedFixtureLink link) throws Exception {
         Model small = never();
         Result size = new Result();
@@ -266,12 +267,12 @@ final class LiveDiagnosisAcceptance {
         Result attempts = new Result();
         start(context, service, repeated, attempts, false, DEFAULT_MS, DEFAULT_BYTES);
         attempts.expect("request_limit");
-        require(repeated.requests.size() == 4, "request cap");
+        require(repeated.requests.size() == RecordingDiagnosis.REQUESTS, "request cap");
         Model flood = new Model((request, attempt, events) -> {
             if (attempt == 1) complete(events, call("signal_list", "{}"));
             else {
                 String id = signalId(request, "engine.maf");
-                JSONObject[] proposals = new JSONObject[12];
+                JSONObject[] proposals = new JSONObject[RecordingDiagnosis.PROPOSALS];
                 for (int i = 0; i < proposals.length; i++) proposals[i] = read(id);
                 complete(events, proposals);
             }
@@ -280,7 +281,10 @@ final class LiveDiagnosisAcceptance {
         Result proposals = new Result();
         start(context, service, flood, proposals, false, DEFAULT_MS, DEFAULT_BYTES);
         proposals.expect("tool_limit");
-        require(flood.requests.size() == 2 && count(link, "0110") == before + 11, "no thirteenth diagnostic proposal executed");
+        // Automatic recording keeps polling MAF in the background, so the adapter log is only a lower bound here.
+        long executed = proposals.steps.stream().filter(s -> s.title.startsWith("Signal lesen") && RecordingDiagnosis.Step.DONE.equals(s.state)).count();
+        require(flood.requests.size() == 2 && executed == RecordingDiagnosis.PROPOSALS - 1 && count(link, "0110") >= before + executed
+            && proposals.steps.stream().anyMatch(s -> s.title.contains("Werkzeuglimit")), "no diagnostic proposal beyond the cap executed: " + executed);
     }
 
     // REQ-051.3: an in-flight job keeps the owner; diagnosis neither queues nor preempts.
@@ -296,6 +300,41 @@ final class LiveDiagnosisAcceptance {
             view.expect("busy");
             require(model.requests.isEmpty(), "busy returns before model");
         } finally { job.release.countDown(); }
+        await(() -> service.liveDiagnosisSource().gate() == null, "job ends normally");
+    }
+
+    // #416: a job that starts while the diagnosis runs makes the next read a "busy" result for the model; the diagnosis goes on.
+    private static void busyDuringDiagnosis(Context context, ObdService service, SharedFixtureLink link) throws Exception {
+        SharedFixtureLink.Hold job = new SharedFixtureLink.Hold("03");
+        JSONObject[] afterBusy = new JSONObject[1];
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) { complete(events, call("signal_list", "{}")); return; }
+            if (attempt == 2) {
+                link.hold = job;
+                service.runJob("dtc.scan");
+                require(job.entered.await(4, TimeUnit.SECONDS), "job started during the diagnosis");
+                complete(events, read(signalId(request, "engine.maf")));
+                return;
+            }
+            afterBusy[0] = request;
+            job.release.countDown();
+            complete(events, message(new JSONObject().put("findings", "Adapter war belegt").put("uncertainty", "Kein Messwert")
+                .put("missing_evidence", "MAF").put("evidence", new JSONArray()).toString()));
+        });
+        Result view = new Result();
+        try {
+            start(context, service, model, view, false, DEFAULT_MS, DEFAULT_BYTES);
+            view.expect("completed");
+        } finally { job.release.countDown(); }
+        boolean busyResult = false;
+        JSONArray input = afterBusy[0].getJSONArray("input");
+        for (int i = 0; i < input.length(); i++) {
+            JSONObject item = input.getJSONObject(i);
+            if (!"function_call_output".equals(item.optString("type"))) continue;
+            JSONArray outcomes = new JSONObject(item.getString("output")).getJSONArray("outcomes");
+            for (int j = 0; j < outcomes.length(); j++) busyResult |= "busy".equals(outcomes.getJSONObject(j).optString("outcome"));
+        }
+        require(busyResult && model.requests.size() == 3, "#416 the busy read reaches the model as a result and the diagnosis continues");
         await(() -> service.liveDiagnosisSource().gate() == null, "job ends normally");
     }
 
@@ -389,8 +428,14 @@ final class LiveDiagnosisAcceptance {
         }
         return selected;
     }
+    /** The current facts: the last user message of the conversation (REQ-050.15). */
     private static JSONObject projection(JSONObject request) throws Exception {
-        return new JSONObject(request.getJSONArray("input").getJSONObject(1).getString("content"));
+        JSONArray input = request.getJSONArray("input");
+        for (int i = input.length() - 1; i >= 0; i--) {
+            JSONObject item = input.getJSONObject(i);
+            if ("user".equals(item.optString("role")) && item.optString("content").startsWith("{")) return new JSONObject(item.getString("content"));
+        }
+        throw new AssertionError("no facts in request");
     }
     private static String signalId(JSONObject request, String semantic) throws Exception {
         JSONArray signals = projection(request).getJSONArray("signals");

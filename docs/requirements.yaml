@@ -1104,7 +1104,7 @@ requirements:
       - id: REQ-041.5
         text: "A tool that would change a restricted diagnostic session is refused before it sends vehicle traffic; existing safety cleanup after an error remains permitted."
       - id: REQ-041.6
-        text: "One diagnosis starts at most 20 live signal reads and one DTC scan; after 60 seconds from its start or after cancellation it starts no further live work and returns a typed budget or cancellation outcome. An exchange already in progress may finish under its existing transport timeout."
+        text: "One diagnosis starts at most 100 live signal reads and one DTC scan; after 30 minutes from its start or after cancellation it starts no further live work and returns a typed budget or cancellation outcome (amended #416; previously 20 reads and 60 seconds). An exchange already in progress may finish under its existing transport timeout."
       - id: REQ-041.7
         text: "When the vehicle is disconnected or the session owner is busy, or a requested signal or job is unavailable or unsupported, the tool returns the corresponding typed outcome without starting that work."
       - id: REQ-041.8
@@ -1556,7 +1556,7 @@ requirements:
       - id: REQ-050.2
         text: "Normal flow: The start tap is the consent to send the diagnosis facts to ChatGPT; the audit records this disclosure once before the first request and records every request exactly as sent (amended #410: no per-request preview). Only semantic excerpts and reviewed necessary instructions/tool data are sent, never a full recording, raw frames, VIN, ECU or adapter identifiers, or credential data in the diagnostic JSON."
       - id: REQ-050.3
-        text: "Normal flow: A user-started diagnosis reports progress, attempts at most four model requests and processes at most twelve tool proposals including refusals. Set a monotonic 60-second diagnosis deadline from the first model attempt. At the deadline the runtime stops the diagnosis, cancels any in-flight model request and starts no more work; an already-started live exchange is governed by REQ-051.7."
+        text: "Normal flow: A user-started diagnosis reports progress, attempts at most 50 model requests and processes at most 100 tool proposals including refusals; one response may propose several calls. Set a monotonic 30-minute diagnosis deadline from the first model attempt (amended #416, owner decision 2026-12-04; previously four requests, twelve proposals and 60 seconds). At the deadline the runtime stops the diagnosis, cancels any in-flight model request and starts no more work; an already-started live exchange is governed by REQ-051.7."
       - id: REQ-050.4
         text: "Normal flow: Use the accepted ChatGPT-plan account and one model client behind the same audited interface as the scripted client. REQ-045 records actual sends, streams and outcomes; inspection resolves evidence without re-running a model or tool."
       - id: REQ-050.5
@@ -1579,6 +1579,8 @@ requirements:
         text: "Normal flow: The approved saved-recording cloud request contains the fixed question, reviewed static instructions and tool declarations, necessary model and protocol metadata, and only a closed projection of selected recording facts. The projection admits reviewed semantic signal names, decoded numeric values and their units, known diagnostic trouble codes, typed availability and freshness, and session-local evidence numbers. The app resolves those numbers to recording events locally. Given a local result with responder IDs, paths, absolute timestamps, raw data or arbitrary text in errors or notes, none of those fields appears in the previewed or dispatched diagnostic JSON."
       - id: REQ-050.14
         text: "Failure condition the model returns text, an unknown tool, or invalid tool arguments that contain material outside the approved request contract → safe stop for that content: Never echo it into a later request. A follow-up may include only necessary provider correlation metadata, validated closed tool calls and typed permitted results or refusal codes. An offline test injects identifier markers into model text and invalid arguments and verifies that none of the markers appears in any subsequent cloud request. Preserve the actual received content in the local audit as required by REQ-045."
+      - id: REQ-050.15
+        text: "Normal flow: Every follow-up request is the conversation so far: the fixed task, each earlier validated tool call (closed tool name, validated arguments, a provider call id of at most 64 letters, digits, '_' or '-', otherwise an app-assigned id) followed by its result in the closed fact projection, and then the current facts with their freshness. Model text, reasoning items and refused or invalid calls never enter it (REQ-050.14). In the offline fixture the second request carries the first recording_inspect call and its result and no marker from the model's text (#416)."
 
   - id: REQ-051
     title: Run a bounded one-tap assistant diagnosis in an existing live vehicle session
@@ -1596,7 +1598,7 @@ requirements:
       - id: REQ-051.1
         text: "Normal flow: A user starts the diagnosis with one tap in a connected session, at any vehicle speed (amended #410). The assistant shows the active source, read progress and cancellation, obtains only currently supported typed facts from the existing session owner, and finishes with facts, uncertainty and exact capture evidence references."
       - id: REQ-051.2
-        text: "Normal flow: Use the same four-attempt, twelve-proposal, 60-second and 128 KiB request ceilings, start-tap consent and actual-send audit as recorded diagnosis. Also enforce REQ-041 live budgets and existing session rules; the stricter applicable budget always wins. No second owner, new restricted diagnostic session, raw operation or write is exposed."
+        text: "Normal flow: Use the same request, proposal, 30-minute and 128 KiB request ceilings, conversation rule, start-tap consent and actual-send audit as recorded diagnosis (REQ-050.3, REQ-050.15). Also enforce REQ-041 live budgets and existing session rules; the stricter applicable budget always wins. Once the diagnosis has begun, another job holding the adapter makes the affected call a typed 'busy' result for the model instead of ending the diagnosis (#416); a job already running at the start still ends it with 'busy' (REQ-051.3). No second owner, new restricted diagnostic session, raw operation or write is exposed."
       - id: REQ-051.3
         text: "Failure condition the session owner is busy with a job or observation that cannot share the serialized path → try again: Return the existing busy outcome without queueing, preempting that job, or taking another connection; the user may explicitly try again."
       - id: REQ-051.4
