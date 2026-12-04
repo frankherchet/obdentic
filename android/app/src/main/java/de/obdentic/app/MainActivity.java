@@ -216,7 +216,7 @@ public class MainActivity extends Activity {
         status.setTextColor(phase.equals("error")?0xffffa79c:MUTED);
         if(!historyMode.equals(mode)){historyMode=mode;histories.clear();lastSamples.clear();}
         collectHistory();
-        String key=pending.signature()+"|"+screen+"|"+mode+"|"+phase+"|"+state.optString("recording")+"|"+state.optString("autoRecording")+state.optBoolean("autoRecord")+"|"+array("selected").toString()+"|"+state.opt("vehicles")+"|"+udsStructureKey();
+        String key=pending.signature()+"|"+screen+"|"+mode+"|"+phase+"|"+state.optString("recording")+"|"+state.optString("autoRecording")+state.optBoolean("autoRecord")+"|"+array("selected").toString()+"|"+state.opt("vehicles")+"|"+udsStructureKey()+"|"+agentState();
         if(screen==Screen.LIVE)key+="|"+smartStructureKey()+"|"+state.opt("component")+"|"+gapStructureKey()+"|"+coverageKind(state)+"|"+(array("values").length()>0);
         if(screen==Screen.LIVE&&mode.equals("replay"))key+="|"+state.optBoolean("busy")+"|"+state.optString("replayFile");
         if(screen==Screen.DIAGNOSE||screen==Screen.AUFNAHMEN||screen==Screen.ADAPTER)key+="|"+state.optBoolean("busy");
@@ -421,6 +421,9 @@ public class MainActivity extends Activity {
         switch(screen){case LIVE:live();break;case DIAGNOSE:diagnose();break;case AUFNAHMEN:recordings();break;case ADAPTER:connection();break;case FAHRZEUGE:vehicles();break;default:accountTab();}}
     /** #418: a diagnosis runs in the agent window; while one runs, every start button reopens it instead of starting another. */
     private static boolean agentRunning(){AgentRun run=AgentRun.current();return run!=null&&run.running();}
+    /** A finished run stays viewable until the next one starts, so its outcome and finding remain reachable (REQ-059.4). */
+    private static boolean agentFinished(){AgentRun run=AgentRun.current();return run!=null&&!run.running();}
+    private static String agentState(){return agentRunning()?"running":agentFinished()?"finished":"none";}
     private void openAgentWindow(){startActivity(new Intent(this,AgentActivity.class));}
     private void openRecordingDiagnosis(String filename){
         if(agentRunning()){openAgentWindow();return;}
@@ -447,7 +450,8 @@ public class MainActivity extends Activity {
             note(assistant,"AUFNAHME ANALYSIEREN",ACCENT);
             note(assistant,filename.isEmpty()?"Keine Aufnahme ausgewählt":filename,MUTED);
             Button analyze=addButton(assistant,agentRunning()?"Laufende ChatGPT-Diagnose öffnen":"Diagnose mit ChatGPT",()->act(()->openRecordingDiagnosis(filename)));
-            analyze.setEnabled(!filename.isEmpty()&&!state.optBoolean("busy"));
+            analyze.setEnabled(agentRunning()||!filename.isEmpty()&&!state.optBoolean("busy"));
+            if(agentFinished()&&!AgentRun.current().live())addButton(assistant,"Letzte Diagnose ansehen",this::openAgentWindow);
         }
         boolean recordingNow=!state.optString("recording").isEmpty();
         if(!replay&&!ready){
@@ -778,10 +782,12 @@ public class MainActivity extends Activity {
         JSONObject vehicle=state.optJSONObject("vehicle");boolean inventoryShown=vehicle!=null&&vehicle.length()>0;
         if(!inventoryShown)smallNote(v,lastFailed.equals("inventory")?"Beim letzten Versuch nicht erfasst":"Noch nicht erfasst · liest FIN und antwortende Steuergeräte",MUTED);
         if(inventoryShown)showInventory(vehicle);
-        if(agentRunning()||"live".equals(state.optString("mode"))&&"ready".equals(state.optString("phase"))){
+        boolean liveReady="live".equals(state.optString("mode"))&&"ready".equals(state.optString("phase")),lastLive=agentFinished()&&AgentRun.current().live();
+        if(agentRunning()||liveReady||lastLive){
             LinearLayout assistant=card();note(assistant,"LIVE-DIAGNOSE MIT CHATGPT",ACCENT);
             smallNote(assistant,agentRunning()?"Eine ChatGPT-Diagnose läuft im Hintergrund weiter.":"Startet sofort, auch während der Fahrt, im eigenen Fenster. Liest vorhandene Signale und Fehlercodes, ändert nichts; die gelesenen Fakten gehen an ChatGPT. Das Fenster darfst du verlassen, die Diagnose läuft weiter.",MUTED);
-            addButton(assistant,agentRunning()?"Laufende Diagnose öffnen":"Live-Diagnose starten",()->act(this::openLiveDiagnosis));
+            if(agentRunning()||liveReady)addButton(assistant,agentRunning()?"Laufende Diagnose öffnen":"Live-Diagnose starten",()->act(this::openLiveDiagnosis));
+            if(lastLive)addButton(assistant,"Letzte Diagnose ansehen",this::openAgentWindow);
         }
         boolean extended=udsActive(state);
         if(extended)udsSessionCard(); // the way back to the standard session stays reachable without opening the checks

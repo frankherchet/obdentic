@@ -1796,4 +1796,4 @@ requirements:
       - id: REQ-059.3
         text: "Failure condition a diagnosis is already running when another start is requested → back on track: No second diagnosis starts; the request opens the running one."
       - id: REQ-059.4
-        text: "Normal flow: Only Abbrechen in the window stops a running diagnosis. After the end the window shows the outcome, the finding and its evidence below the steps; the whole list can be copied as text."
+        text: "Normal flow: Only Abbrechen in the window stops a running diagnosis. After the end the window shows the outcome, the finding and its evidence below the steps; the whole list can be copied as text. A run that ended while its window was closed stays viewable through 'Letzte Diagnose ansehen' until the next diagnosis starts."

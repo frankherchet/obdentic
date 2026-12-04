@@ -999,7 +999,8 @@ gesendete Anfrage oder das Werkzeugergebnis auf. Oben stehen Laufzeit, Restzeit,
 Werkzeugaufrufe (von 100); **Kopieren** legt die ganze Liste in die Zwischenablage. **Schließen**,
 Zurück, Home oder Bildschirm aus beenden die Diagnose nicht; der Startknopf oder die Diagnose-Karte
 öffnet das Fenster mit dem ganzen Verlauf wieder. Nur **Abbrechen** stoppt sie, und solange eine
-Diagnose läuft, startet keine zweite. Die Anzeige ändert nichts daran, was gesendet oder protokolliert wird.
+Diagnose läuft, startet keine zweite. Eine beendete Diagnose bleibt über **Letzte Diagnose ansehen**
+erreichbar, bis die nächste startet. Die Anzeige ändert nichts daran, was gesendet oder protokolliert wird.
 
 Der Start ist deine Zustimmung zur Übertragung; es gibt keine Vorschau pro Anfrage.
 Das Protokoll hält jede gesendete Anfrage genau fest. ChatGPT erhält die
