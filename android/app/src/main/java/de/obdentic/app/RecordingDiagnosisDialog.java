@@ -22,7 +22,6 @@ import org.json.JSONObject;
 
 /** #413: the diagnosis shows each step as it happens, one line per request or tool call, expandable for details. */
 final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
-    private static final long TIME_LIMIT_S = 60;
     private final Activity activity;
     private final RecordingDiagnosis run;
     private final RecordingDiagnosis.LiveSource live;
@@ -32,7 +31,7 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
     private final AlertDialog dialog;
     private final Handler ticker = new Handler(Looper.getMainLooper());
     private final LinkedHashMap<Integer, Row> rows = new LinkedHashMap<>();
-    private long shownAt;
+    private long shownAt, deadlineAt;
     private int requests, tools;
     private boolean done;
 
@@ -108,6 +107,7 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
         activity.runOnUiThread(() -> {
             if (!dialog.isShowing()) return;
             requests = step.requests; tools = step.tools;
+            if (step.remainingMs >= 0) deadlineAt = SystemClock.elapsedRealtime() + step.remainingMs;
             Row row = rows.get(step.id);
             if (row == null) {
                 TextView title = new TextView(activity), detail = new TextView(activity);
@@ -200,10 +200,12 @@ final class RecordingDiagnosisDialog implements RecordingDiagnosis.View {
         if (!done) ticker.postDelayed(this::tick, 500);
     }
 
+    /** Elapsed time since the start, the diagnosis's own remaining time once its deadline runs, and the used budgets. */
     private void updateBudget() {
-        long elapsed = shownAt == 0 ? 0 : (SystemClock.elapsedRealtime() - shownAt) / 1000;
-        budget.setText(String.format(Locale.GERMANY, "Laufzeit %d / %d s · Anfragen %d / 4 · Werkzeuge %d / 12",
-            Math.min(elapsed, TIME_LIMIT_S), TIME_LIMIT_S, requests, tools) + (done ? " · beendet" : ""));
+        long now = SystemClock.elapsedRealtime(), elapsed = shownAt == 0 ? 0 : (now - shownAt) / 1000;
+        String left = deadlineAt == 0 ? "Zeitlimit ab der ersten Anfrage" : "noch " + Math.max(0, (deadlineAt - now + 999) / 1000) + " s";
+        budget.setText(String.format(Locale.GERMANY, "Laufzeit %d s · %s · Anfragen %d / 4 · Werkzeuge %d / 12",
+            elapsed, left, requests, tools) + (done ? " · beendet" : ""));
     }
 
     private void copy() {

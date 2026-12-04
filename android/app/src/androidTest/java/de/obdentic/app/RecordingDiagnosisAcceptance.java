@@ -145,8 +145,12 @@ final class RecordingDiagnosisAcceptance {
 
         // REQ-058.1/.2/.4: the completed run shows each request and tool call as one line with expandable detail.
         RecordingDiagnosis.Step firstRequest = replay.done("Anfrage 1 von 4 an ChatGPT");
-        require(firstRequest.expandable && firstRequest.detail.contains("\"recording_inspect\"") && firstRequest.durationMs >= 0,
-            "REQ-058.1 a request line holds what was sent and how long it took");
+        require(firstRequest.expandable && firstRequest.detail.contains("\"recording_inspect\"") && firstRequest.detail.contains("\"synthetic-recording-diagnosis\""),
+            "REQ-058.1 a request line holds the exact request that was sent");
+        RecordingDiagnosis.Step preflightLine = replay.steps.stream().filter(s -> s.title.startsWith("Aufnahme auslesen")
+            && RecordingDiagnosis.Step.DONE.equals(s.state)).findFirst().orElseThrow(() -> new AssertionError("no preflight line"));
+        require(preflightLine.remainingMs == -1 && firstRequest.remainingMs > 0 && firstRequest.remainingMs <= 60_000,
+            "REQ-058.4 the remaining time starts with the first request, not with the dialog");
         RecordingDiagnosis.Step inspect = replay.done("Aufnahme auslesen");
         require(inspect.title.contains("Aufnahme gelesen") && inspect.expandable && inspect.detail.contains("\"outcome\""), "REQ-058.1 tool line with one-line result and full detail");
         require(replay.done("ChatGPT").detail.contains("EGR-Position unbekannt"), "REQ-058.2 the model's answer text is shown");
@@ -180,9 +184,13 @@ final class RecordingDiagnosisAcceptance {
         // REQ-058.3: a slow audit write is shown as its own warning line instead of silent waiting.
         AgentAuditSession.Sync previousSync = AgentAuditSession.sync;
         try {
+            // The start event is written before the diagnosis observes its audit, so the second write is the slow one.
+            java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
             AgentAuditSession.sync = fd -> {
                 fd.sync();
-                try { Thread.sleep(RecordingDiagnosis.SLOW_AUDIT_MS + 100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (writes.incrementAndGet() == 2) {
+                    try { Thread.sleep(RecordingDiagnosis.SLOW_AUDIT_MS + 100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                }
             };
             Result slow = execute(context, source, new Model((body, index, events) -> complete(events, call("dtc_scan", "{}"))), false, new Result(0));
             slow.expect("tool_refused");
@@ -226,8 +234,11 @@ final class RecordingDiagnosisAcceptance {
             for (int i = 0; i < items.length; i++) items[i] = call("recording_inspect", "{}");
             complete(events, items);
         });
-        execute(context, source, tooMany, false, new Result(0)).expect("tool_limit");
+        Result capTools = execute(context, source, tooMany, false, new Result(0));
+        capTools.expect("tool_limit");
         require(tooMany.requests.size() == 1, "tool cap prevents a follow-up request");
+        require(capTools.steps.stream().anyMatch(s -> RecordingDiagnosis.Step.FAILED.equals(s.state) && s.title.contains("Werkzeuglimit")),
+            "REQ-058.1 the call beyond the tool cap is a failed line, not hidden");
         for (boolean time : new boolean[] {false, true}) {
             Model stalled = new Model((body, index, events) -> {
                 try { Thread.sleep(8000); }

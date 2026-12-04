@@ -28,7 +28,8 @@ public final class AgentAuditSession {
     /** REQ-045.29: from 80 % of the total budget on, a warning is due before more work. Counts every audit byte, active and incomplete included. */
     public static boolean storageWarning(Context context) throws IOException {
         Context app = context.getApplicationContext();
-        return bytes(app.getContentResolver(), AgentAuditStorage.selected(app)) >= (TOTAL_LIMIT * 4 + 4) / 5;
+        Uri location = AgentAuditStorage.existing(app); // viewing the warning never creates the audit subfolder
+        return location != null && bytes(app.getContentResolver(), location) >= (TOTAL_LIMIT * 4 + 4) / 5;
     }
     public boolean failed() { synchronized (LOCK) { return failed; } }
     private static final String PREFIX = "obdentic-agent-", MIME = "application/x-ndjson";
@@ -281,8 +282,11 @@ public final class AgentAuditSession {
                 if (toolThread != null && toolThread != Thread.currentThread()) toolThread.interrupt();
                 throw new IOException("Protokoll konnte nicht dauerhaft gespeichert werden");
             }
-            Observer watching = observer; // outside the try: a display problem never marks the audit failed
-            if (watching != null) watching.appended(type, SystemClock.elapsedRealtime() - started);
+            Observer watching = observer; // after the durable write: a display problem never marks the audit failed or fails the caller
+            if (watching != null) {
+                try { watching.appended(type, SystemClock.elapsedRealtime() - started); }
+                catch (RuntimeException ignored) { /* display only */ }
+            }
         }
     }
     /** Expire only whole, structurally verified completed sessions; never the active file. */

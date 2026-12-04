@@ -58,7 +58,12 @@ public final class AgentAuditStorage {
      * Restore the chosen grant before every use; permission loss is a hard failure. Returns the audit location: the chosen tree
      * itself, or the export tree's audit subfolder as a document URI inside that tree (created on first use).
      */
-    public static Uri selected(Context context) throws IOException {
+    public static Uri selected(Context context) throws IOException { return locate(context, true); }
+
+    /** Like {@link #selected}, but never creates the audit subfolder: null while no audit has been written there yet. */
+    public static Uri existing(Context context) throws IOException { return locate(context, false); }
+
+    private static Uri locate(Context context, boolean create) throws IOException {
         String chosen = folder(context);
         if (!chosen.isEmpty()) return granted(context, chosen);
         String export = RecordingExporter.folder(context);
@@ -67,8 +72,8 @@ public final class AgentAuditStorage {
         ContentResolver resolver = context.getContentResolver();
         synchronized (CACHE_LOCK) {
             if (export.equals(cachedExport) && cachedLocation != null && exists(resolver, cachedLocation)) return cachedLocation;
-            Uri location = subfolder(resolver, tree);
-            cachedExport = export; cachedLocation = location;
+            Uri location = subfolder(resolver, tree, create);
+            if (location != null) { cachedExport = export; cachedLocation = location; }
             return location;
         }
     }
@@ -86,7 +91,7 @@ public final class AgentAuditStorage {
         return tree;
     }
 
-    private static Uri subfolder(ContentResolver resolver, Uri tree) throws IOException {
+    private static Uri subfolder(ContentResolver resolver, Uri tree, boolean create) throws IOException {
         try {
             String root = DocumentsContract.getTreeDocumentId(tree);
             Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, root);
@@ -99,6 +104,7 @@ public final class AgentAuditStorage {
                     return DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0));
                 }
             }
+            if (!create) return null;
             Uri created = DocumentsContract.createDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, root),
                 DocumentsContract.Document.MIME_TYPE_DIR, SUBFOLDER);
             if (created == null) throw new IOException("Protokollunterordner konnte nicht angelegt werden");

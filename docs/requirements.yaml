@@ -1773,4 +1773,4 @@ requirements:
       - id: REQ-058.3
         text: "Failure condition a local audit write takes one second or longer → back on track: The slow write appears as its own warning line with its duration, so time lost to the audit folder is distinguishable from a slow model or network."
       - id: REQ-058.4
-        text: "Normal flow: The dialog shows the elapsed time of the 60-second limit and the model requests (of 4) and tool calls (of 12) used so far; after the end every still-running line reads as stopped, the outcome stays below the list, and the whole list can be copied as text."
+        text: "Normal flow: The dialog shows the elapsed time, the remaining time of the diagnosis deadline once that deadline runs (live: from the start; recording: from the first model request, before that it says so), and the model requests (of 4) and tool calls (of 12) used so far; after the end every still-running line reads as stopped, the outcome stays below the list, and the whole list can be copied as text."

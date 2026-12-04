@@ -27,7 +27,8 @@ public final class RecordingDiagnosis {
 
     /** #413: an audit append at least this slow is shown as its own warning line. */
     static final long SLOW_AUDIT_MS = 1_000;
-    private static final int DETAIL_LIMIT = 16_000;
+    /** Large enough for the whole request (128 KiB) and ordinary tool results; only pathological details are cut. */
+    private static final int DETAIL_LIMIT = 256 * 1024;
 
     /** #413: one line of the visible activity; a later step with the same id replaces that line (streamed text, tool result). */
     public static final class Step {
@@ -40,9 +41,11 @@ public final class RecordingDiagnosis {
         public final boolean expandable;
         /** Model requests and tool proposals used so far, out of 4 and 12. */
         public final int requests, tools;
-        Step(int id, long startedMs, long durationMs, String title, String detail, String state, boolean expandable, int requests, int tools) {
+        /** Milliseconds left of the diagnosis deadline, or -1 before the deadline has started (recording: first request). */
+        public final long remainingMs;
+        Step(int id, long startedMs, long durationMs, String title, String detail, String state, boolean expandable, int requests, int tools, long remainingMs) {
             this.id = id; this.startedMs = startedMs; this.durationMs = durationMs; this.title = title; this.detail = detail;
-            this.state = state; this.expandable = expandable; this.requests = requests; this.tools = tools;
+            this.state = state; this.expandable = expandable; this.requests = requests; this.tools = tools; this.remainingMs = remainingMs;
         }
     }
 
@@ -188,6 +191,7 @@ public final class RecordingDiagnosis {
             JSONObject[] inspected = new JSONObject[1];
             JSONObject reference = new JSONObject().put("recording_ref", source.getName());
             int preflight = open(toolTitle(TOOL, "{}"), "", true);
+            try {
             audit.runTool("turn1", null, "preflight", TOOL, "{}", true, "recording_preflight", () -> {
                 check();
                 inspected[0] = nativeCall(handle, "assistant.tool", "{\"tool\":\"recording_inspect\"}").getJSONObject("data");
@@ -207,6 +211,10 @@ public final class RecordingDiagnosis {
                 }
                 return new AgentAuditSession.ToolResult(result, null, facts == null ? null : reference);
             });
+            } catch (IOException | RuntimeException e) {
+                emit(preflight, Step.FAILED, toolTitle(TOOL, "{}") + " · fehlgeschlagen", "", true);
+                throw e;
+            }
             JSONObject raw = inspected[0];
             emit(preflight, "ok".equals(raw.optString("outcome")) ? Step.DONE : Step.FAILED,
                 toolTitle(TOOL, "{}") + " · " + toolSummary(TOOL, raw), pretty(raw), true);
@@ -332,7 +340,11 @@ public final class RecordingDiagnosis {
                 check();
                 JSONObject item = output.getJSONObject(i);
                 if ("function_call".equals(item.optString("type"))) {
-                    if (proposals == PROPOSALS) return "tool_limit";
+                    if (proposals == PROPOSALS) {
+                        String title = toolTitle(item.optString("name"), item.optString("arguments"));
+                        emit(open(title, "", false), Step.FAILED, title + " · Werkzeuglimit (" + PROPOSALS + ") erreicht, nicht ausgeführt", "", false);
+                        return "tool_limit";
+                    }
                     proposals++;
                     usedTools = proposals;
                     String name = item.optString("name"), args = item.optString("arguments");
@@ -499,10 +511,14 @@ public final class RecordingDiagnosis {
         return id;
     }
 
+    /** Display only: a failing view never changes the diagnosis outcome or the audit. */
     private void emit(int id, String state, String title, String detail, boolean expandable) {
         long begun = stepStarts.getOrDefault(id, elapsed());
         String shown = detail.length() > DETAIL_LIMIT ? detail.substring(0, DETAIL_LIMIT) + "\n… gekürzt" : detail;
-        view.step(new Step(id, begun, Step.RUNNING.equals(state) ? -1 : elapsed() - begun, title, shown, state, expandable, usedRequests, usedTools));
+        long end = deadline, left = end == Long.MAX_VALUE ? -1 : Math.max(0, end - SystemClock.elapsedRealtime());
+        try {
+            view.step(new Step(id, begun, Step.RUNNING.equals(state) ? -1 : elapsed() - begun, title, shown, state, expandable, usedRequests, usedTools, left));
+        } catch (RuntimeException ignored) { /* the activity list is not part of the diagnosis */ }
     }
 
     /** A slow audit write costs diagnosis time; it is shown instead of looking like a silent model. */
@@ -510,7 +526,7 @@ public final class RecordingDiagnosis {
         if (millis < SLOW_AUDIT_MS) return;
         String title = "Protokoll schreiben dauerte " + seconds(millis) + " · " + type;
         emit(open(title, "", false), Step.WARNING, title,
-            "Das lokale Diagnoseprotokoll wird vor jedem Schritt dauerhaft gespeichert. Ein langsamer Protokollordner verbraucht die 60 Sekunden der Diagnose.", false);
+            "Das lokale Diagnoseprotokoll wird vor jedem Schritt dauerhaft gespeichert. Ein langsamer Protokollordner verbraucht Zeit der Diagnose.", false);
     }
 
     static String toolTitle(String name, String args) {
