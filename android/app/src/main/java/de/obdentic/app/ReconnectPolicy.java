@@ -30,6 +30,8 @@ public final class ReconnectPolicy {
     public synchronized boolean startup() { if (!enabled) return false; state = State.CONNECTING; attempts = 0; return true; }
     /** An established session was lost. Pause before the retry in ms, or -1 when no automatic attempt may follow (REQ-020.4/.6). */
     public synchronized long lost() { if (!enabled || state == State.STOPPED) return -1; attempts = 0; state = State.WAITING; return delayMs(attempts++); }
+    /** REQ-037.4: the session ended after a long measurement gap. Retries start at the long pause; -1 when no automatic attempt may follow. */
+    public synchronized long idle() { if (!enabled || state == State.STOPPED) return -1; attempts = PAUSES_MS.length; state = State.WAITING; return delayMs(attempts++); }
     /** An automatic attempt failed or was postponed. Pause before the next one, or -1 when it is not an automatic attempt. */
     public synchronized long failed() { if (!enabled || state != State.CONNECTING) return -1; state = State.WAITING; return delayMs(attempts++); }
     /** The pause is over; true when the attempt may start now. */

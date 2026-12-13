@@ -386,7 +386,9 @@ final class MeasurementGapAcceptance {
             require(traffic2 == traffic, "REQ-037.3 replay sends nothing to an adapter: " + (traffic2 - traffic) + " commands");
             legacyReplay(service, context);
             require(finalTraffic(links) == traffic, "an old recording opens without any adapter traffic");
+            idleLimit(service, dir, links);
         } finally {
+            MeasurementGap.idleLimitMs = 600_000L;
             service.rotateMs = savedRotateMs; service.rotateBytes = savedRotateBytes;
             service.disconnect(); service.connector = savedConnector; service.vehicles = savedStore; service.permissionOverride = savedPermission; service.bluetoothOverride = savedBluetooth;
             service.setAutoRecord(savedAutoRecord);
@@ -394,6 +396,43 @@ final class MeasurementGapAcceptance {
             service.setAutoConnect(true);
             Set<String> created = names(dir); created.removeAll(before); for (String n : created) new File(dir, n).delete();
         }
+    }
+
+    /** REQ-037.4 with a shortened limit: a gap that stays open ends the session; nothing more is sent, the retry waits at the long pause. */
+    private static void idleLimit(ObdService service, File dir, List<Link> links) throws Exception {
+        Set<String> before = names(dir);
+        MeasurementGap.idleLimitMs = 15_000L;
+        service.setAutoConnect(true);
+        service.connect(ADAPTER);
+        waitFor(() -> "ready".equals(service.snapshot().optString("phase")) && "live".equals(service.snapshot().optString("mode")) && !service.snapshot().optBoolean("busy"), "ready live session for the idle limit", 30_000);
+        waitFor(() -> !service.snapshot().optString("autoRecording").isEmpty(), "continuous recording", 30_000);
+        Link link = links.get(links.size() - 1);
+        select(service, RPM, COOLANT);
+        waitFor(() -> finiteValue(service, RPM) != null, "a value before the silence", 15_000);
+        link.silentAll = true;
+        waitFor(() -> gap(service).optBoolean("active"), "gap before the idle limit", 25_000);
+        long opened = SystemClock.elapsedRealtime();
+        SystemClock.sleep(12_000);
+        require("ready".equals(service.snapshot().optString("phase")) && gap(service).optBoolean("active"), "REQ-037.4 the session stays up before the limit: " + service.snapshot().optString("phase"));
+        waitFor(() -> "error".equals(service.snapshot().optString("phase")), "session ended at the idle limit", 15_000);
+        long ended = SystemClock.elapsedRealtime();
+        require(ended - opened >= 14_000 && ended - opened <= 20_000, "REQ-037.4 the session ends when the gap reaches the limit: " + (ended - opened) + " ms");
+        waitFor(() -> !gap(service).optBoolean("active") && service.snapshot().optString("autoRecording").isEmpty(), "gap and recording closed", 5_000);
+        int sent = link.commands.size();
+        SystemClock.sleep(8_000);
+        require(link.commands.size() == sent && !link.isOpen(), "REQ-037.4 the link is closed and nothing more is sent: " + (link.commands.size() - sent));
+        require(links.get(links.size() - 1) == link, "REQ-037.4 no reconnection before the long pause");
+        String message = service.snapshot().optString("message");
+        require(message.startsWith("Keine Messwerte seit 15 s · neuer Versuch in") && message.matches(".*neuer Versuch in (2[0-9]{2}|300) s.*"), "REQ-037.4 the status names only the observation and the next attempt follows after 5 minutes: " + message);
+        for (String forbidden : new String[] {"zündung", "zuendung", "ignition", "fahrzeug"}) require(!message.toLowerCase(Locale.ROOT).contains(forbidden), "REQ-037.4 no ignition or vehicle claim: " + message);
+        Set<String> created = names(dir); created.removeAll(before); List<String> files = new ArrayList<>(created); files.removeIf(n -> !n.endsWith("-auto.jsonl")); Collections.sort(files);
+        require(!files.isEmpty(), "the idle session was recorded");
+        List<JSONObject> last = read(new File(dir, files.get(files.size() - 1)));
+        JSONObject end = last.get(last.size() - 1);
+        require("session_end".equals(end.optString("type")) && "idle".equals(end.optString("reason")), "REQ-037.4 the recording ends with reason idle: " + end);
+        require(gapSequence(last).endsWith("start:no_values,end:stopped"), "REQ-037.4 the gap ends as stopped, never recovered: " + gapSequence(last));
+        service.disconnect(); service.setAutoConnect(false);
+        MeasurementGap.idleLimitMs = 600_000L;
     }
 
     /** REQ-037.3: a recording made before this feature (no gap events) opens as before and shows no gap. */
