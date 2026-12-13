@@ -33,6 +33,17 @@ public final class AppLog {
     public static void e(String tag, String message, Throwable error) { write("ERROR", tag, message, error); }
     public static void logUncaught(Thread thread, Throwable error) { write("FATAL", "uncaught", "thread " + thread.getName(), error); }
 
+    /**
+     * REQ-029.9: remembers the reason of the last failed connection attempt, so a repeat of the same reason is logged as one
+     * line without its stack trace. Cleared once a session is established.
+     */
+    public static final class Repeats {
+        private String last;
+        /** True when this reason differs from the previous one since the last clear: its stack trace is logged. */
+        public synchronized boolean first(String reason) { boolean first = !Objects.equals(reason, last); last = reason; return first; }
+        public synchronized void clear() { last = null; }
+    }
+
     /** The credential shapes used by the audit's fail-closed payload check. */
     public static boolean containsCredentialShape(String text) {
         return text != null && (JWT.matcher(text).find() || BEARER.matcher(text).find());

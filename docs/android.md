@@ -679,7 +679,9 @@ recorded handshake.
 **App debug log (REQ-029):** a separate operational log (`logs/app.log`, text lines
 with time, level, tag and message, also in Logcat) records service lifecycle, every
 connection attempt and its outcome, reconnect delays, BLE status codes, diagnostic jobs,
-recording events and exceptions with full stack traces (including uncaught ones). It
+recording events and exceptions with full stack traces (including uncaught ones; a failed
+connection attempt that repeats the previous attempt's reason is one line without the
+trace, so hours of automatic reconnects do not fill the log, REQ-029.9). It
 never contains VINs, raw adapter traffic or unmasked Bluetooth addresses. The active
 file is sealed as `app-<timestamp>.log` when a connection ends (disconnect, or an error once the link was up) or at 1 MB; the newest 50
 sealed files are kept. Every export run copies the sealed logs next to the recordings,

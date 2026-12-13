@@ -52,6 +52,7 @@ public final class ObdService extends Service {
     public volatile boolean rotateBeforeRead;
     private long recordingBytes, recordingStartedAt;
     private ReconnectPolicy policy = new ReconnectPolicy(true);
+    private final AppLog.Repeats attemptFailures = new AppLog.Repeats(); // REQ-029.9
     private volatile String sessionAddress = "", pendingProfile = "", retryNote = "";
     private volatile long nextAttemptAt;
     private final Runnable retryTick = this::retryTick;
@@ -232,7 +233,7 @@ public final class ObdService extends Service {
     /** REQ-020.1: worker thread, right after initialize and inventory. Remembers the adapter. */
     private void connected(String address) {
         AppLog.i("conn","ready "+address);
-        sessionAddress=address; getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString(KNOWN,address).commit();
+        sessionAddress=address; attemptFailures.clear(); getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString(KNOWN,address).commit();
         policy.success();
         foreground(); worker.execute(this::coverageStoredRefresh);
     }
@@ -661,7 +662,9 @@ public final class ObdService extends Service {
         plan.close(); // REQ-057.5: nothing the plan still held for the lost connection runs later
         String text=error.getMessage()==null ? error.toString():error.getMessage();
         boolean live=mode.equals("live"), established=!sessionAddress.isEmpty(); sessionAddress="";
-        AppLog.e("conn",(established?"session lost: ":"attempt failed: ")+text,error);
+        if(established) AppLog.e("conn","session lost: "+text,error);
+        else if(attemptFailures.first(text)) AppLog.e("conn","attempt failed: "+text,error);
+        else AppLog.e("conn","attempt failed: "+text+" (repeated, stack trace omitted)"); // REQ-029.9
         String resume=established && !recordingProfile.equals(AUTO_PROFILE) ? ReconnectPolicy.resumeProfile(recordingProfile) : ""; // REQ-020.8: before the recording closes
         coverageLedgerFinish(); // #340: the core goes away next; store what the run credited
         Link active=transport; transport=null; if(active!=null) active.close(); destroyCore();
