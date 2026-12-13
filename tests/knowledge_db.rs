@@ -4,7 +4,7 @@ use obdentic::knowledge_db::{
 };
 use std::{fs, path::PathBuf, time::SystemTime};
 
-const PINNED_REVISION: &str = "840fb995fc84a332c4b3870220409bc7d0404b98";
+const PINNED_REVISION: &str = "7f987378db2828f470d4e1831e9a037fc82412f7";
 
 fn temp_dir(label: &str) -> PathBuf {
     let nonce = SystemTime::now()

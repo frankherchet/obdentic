@@ -446,6 +446,7 @@ fn decode_value(decoder: &KnowledgeDecoder, payload: &[u8]) -> Result<Value, Str
             signed,
             scale,
             offset,
+            invalid_raw,
         } => {
             if payload.len() != usize::from(*width_bytes) {
                 return Err(format!(
@@ -472,6 +473,13 @@ fn decode_value(decoder: &KnowledgeDecoder, payload: &[u8]) -> Result<Value, Str
             } else {
                 raw as i128
             };
+            if invalid_raw.contains(&integer) {
+                // #424: the ECU's substitute value is evidence, never a measurement
+                return Err(format!(
+                    "ECU substitute value (raw 0x{raw:0width$X}), no measurement",
+                    width = usize::from(*width_bytes) * 2
+                ));
+            }
             let value = (integer as f64) * scale + offset;
             if !value.is_finite() {
                 return Err("Knowledge linear decoder produced a non-finite value".into());
@@ -680,6 +688,7 @@ mod tests {
                     signed: true,
                     scale: 0.01,
                     offset: 0.0,
+                    invalid_raw: Vec::new(),
                 },
                 &[0xff, 0x9c],
             )
@@ -703,9 +712,101 @@ mod tests {
                 signed: false,
                 scale: 1.0,
                 offset: 0.0,
+                invalid_raw: Vec::new(),
             },
             &[0x01],
         )
         .is_err());
+    }
+
+    // REQ-024.7 (#424): a declared substitute raw value is no value; its neighbours and the signed form decode normally.
+    #[test]
+    fn issue_424_declared_substitute_raw_value_is_not_a_measurement() {
+        let decoder = |signed| KnowledgeDecoder::LinearInteger {
+            width_bytes: 2,
+            endian: Endian::Big,
+            signed,
+            scale: 0.1,
+            offset: -273.1,
+            invalid_raw: vec![3524, -2],
+        };
+        let error = decode_value(&decoder(false), &[0x0d, 0xc4]).unwrap_err();
+        assert_eq!(error, "ECU substitute value (raw 0x0DC4), no measurement");
+        let neighbour = decode_value(&decoder(false), &[0x0d, 0xc5]).unwrap();
+        assert!(
+            (neighbour.as_f64().unwrap() - 79.4).abs() < 1e-9,
+            "{neighbour}"
+        );
+        assert!(decode_value(&decoder(true), &[0xff, 0xfe]).is_err());
+        assert!(
+            decode_value(&decoder(false), &[0xff, 0xfe]).is_ok(),
+            "unsigned 0xFFFE is 65534, not the declared -2"
+        );
+    }
+
+    // REQ-024.7 (#424): a pinned substitute (EA189 exhaust sensor 2, 0x0AAB) is unavailable with the raw response kept;
+    // the oil temperature's 0x0DC4 is an ordinary resolution step and still decodes (79.3 °C).
+    #[test]
+    fn issue_424_pinned_substitute_is_unavailable_and_oil_step_still_decodes() {
+        let catalog = KnowledgeCatalog::embedded_pinned().unwrap();
+        let oil = catalog.definition("vag.ea189.oil.oil_temperature").unwrap();
+        let step = knowledge_outcome(&catalog, oil, Some(&[0x62, 0x11, 0xbe, 0x0d, 0xc4]), None)
+            .read_json(false)
+            .unwrap();
+        assert!(
+            (step["value"].as_f64().unwrap() - 79.3).abs() < 1e-9,
+            "{step}"
+        );
+        let definition = catalog
+            .definition("vag.ea189.exhaust.temperature_sensor2")
+            .unwrap();
+        let outcome = knowledge_outcome(
+            &catalog,
+            definition,
+            Some(&[0x62, 0x14, 0xf7, 0x0a, 0xab]),
+            None,
+        );
+        let result = outcome.read_json(false).unwrap();
+        assert_eq!(result["status"], "unavailable", "{result}");
+        assert!(result["value"].is_null(), "{result}");
+        assert_eq!(
+            result["response"],
+            json!([0x62, 0x14, 0xf7, 0x0a, 0xab]),
+            "{result}"
+        );
+        assert!(
+            result["error"].as_str().unwrap().contains("0x0AAB"),
+            "{result}"
+        );
+    }
+
+    // #293: the EA189 torque factor reads 1.0 for raw 0x2000, and exhaust sensor 2 still decodes other values.
+    #[test]
+    fn issue_293_pinned_torque_factor_and_sensor2_substitute() {
+        let catalog = KnowledgeCatalog::embedded_pinned().unwrap();
+        let torque = catalog
+            .definition("vag.ea189.exhaust.torque_reduction_temperature")
+            .unwrap();
+        let factor = knowledge_outcome(
+            &catalog,
+            torque,
+            Some(&[0x62, 0x10, 0xe3, 0x20, 0x00]),
+            None,
+        )
+        .read_json(false)
+        .unwrap();
+        assert_eq!(factor["value"], json!(1.0), "{factor}");
+        let sensor2 = catalog
+            .definition("vag.ea189.exhaust.temperature_sensor2")
+            .unwrap();
+        let hot = knowledge_outcome(
+            &catalog,
+            sensor2,
+            Some(&[0x62, 0x14, 0xf7, 0x22, 0x10]),
+            None,
+        )
+        .read_json(false)
+        .unwrap();
+        assert_eq!(hot["status"], "available", "{hot}");
     }
 }
