@@ -544,6 +544,8 @@ requirements:
         text: "Definitions with a session requirement other than the default session are never polled as ordinary live signals and their metadata never becomes an ordinary selectable catalog entry before the REQ-027 session is active; only the explicitly activated, ECU-scoped REQ-027 session (by its switch, or by the explicit apply of an OBDentic component preset as in REQ-035.3) may offer them."
       - id: REQ-024.6
         text: Every read result, live or replayed, carries its signal key (the semantic for a standard PID, semantic@target for a Knowledge signal), and live reading, mobile replay, CLI capture replay, the full sweep and obdentic-mobile-report choose the decoder from that key by the same rule, so two signals with the same semantic (different ECUs, or a Knowledge signal sharing a PID's semantic) never overwrite or decode as each other.
+      - id: REQ-024.7
+        text: "A raw value that the pinned Knowledge decoder declares as an ECU substitute value (linear_integer invalid_raw) yields no value: the read is unavailable with the reason 'ECU substitute value (raw 0x…), no measurement', live and in replay, the raw response stays in the result and the recording, and it never counts as a measurement for display, a measurement gap, coverage or a trigger. Decision by @frankherchet on 2026-12-13 (#424), to be validated against real recordings."
 
   - id: REQ-025
     title: Select live signals in a selector structured by ECU and group

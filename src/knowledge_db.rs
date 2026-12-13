@@ -1022,6 +1022,8 @@ pub enum KnowledgeDecoder {
         signed: bool,
         scale: f64,
         offset: f64,
+        /// #424: raw integers the ECU sends as a substitute instead of a measurement.
+        invalid_raw: Vec<i128>,
     },
 }
 
@@ -1032,7 +1034,15 @@ impl KnowledgeDecoder {
                 ensure_decoder_fields_absent(
                     path,
                     &raw,
-                    &["trim", "width_bytes", "endian", "signed", "scale", "offset"],
+                    &[
+                        "trim",
+                        "width_bytes",
+                        "endian",
+                        "signed",
+                        "scale",
+                        "offset",
+                        "invalid_raw",
+                    ],
                 )?;
                 Ok(Self::OpaqueBytes)
             }
@@ -1040,7 +1050,14 @@ impl KnowledgeDecoder {
                 ensure_decoder_fields_absent(
                     path,
                     &raw,
-                    &["width_bytes", "endian", "signed", "scale", "offset"],
+                    &[
+                        "width_bytes",
+                        "endian",
+                        "signed",
+                        "scale",
+                        "offset",
+                        "invalid_raw",
+                    ],
                 )?;
                 let trim = match raw.trim.as_deref() {
                     Some("none") => AsciiTrim::None,
@@ -1121,12 +1138,14 @@ impl KnowledgeDecoder {
                         reason: "linear_integer scale/offset must be finite".into(),
                     });
                 }
+                let invalid_raw = linear_invalid_raw(path, raw.invalid_raw, width_bytes, signed)?;
                 Ok(Self::LinearInteger {
                     width_bytes,
                     endian,
                     signed,
                     scale,
                     offset,
+                    invalid_raw,
                 })
             }
             _ => Err(KnowledgeLoadError::UnknownDecoder(raw.kind)),
@@ -1617,6 +1636,7 @@ struct RawDecoder {
     signed: Option<bool>,
     scale: Option<f64>,
     offset: Option<f64>,
+    invalid_raw: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1888,6 +1908,47 @@ fn parse_hex_u8(path: &Path, field: &str, value: &str) -> Result<u8, KnowledgeLo
     })
 }
 
+/// #424: a declared substitute list is non-empty, unique and representable by the decoder.
+fn linear_invalid_raw(
+    path: &Path,
+    values: Option<Vec<i64>>,
+    width_bytes: u8,
+    signed: bool,
+) -> Result<Vec<i128>, KnowledgeLoadError> {
+    let Some(values) = values else {
+        return Ok(Vec::new());
+    };
+    let values: Vec<i128> = values.into_iter().map(i128::from).collect();
+    let invalid = |reason: String| KnowledgeLoadError::InvalidDefinition {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if values.is_empty() {
+        return Err(invalid(
+            "linear_integer invalid_raw must not be empty".into(),
+        ));
+    }
+    let bits = u32::from(width_bytes) * 8;
+    let (low, high) = if signed {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    };
+    for (index, value) in values.iter().enumerate() {
+        if !(low..=high).contains(value) {
+            return Err(invalid(format!(
+                "linear_integer invalid_raw {value} is outside {low}..={high}"
+            )));
+        }
+        if values[..index].contains(value) {
+            return Err(invalid(format!(
+                "linear_integer invalid_raw repeats {value}"
+            )));
+        }
+    }
+    Ok(values)
+}
+
 fn ensure_decoder_fields_absent(
     path: &Path,
     raw: &RawDecoder,
@@ -1901,6 +1962,7 @@ fn ensure_decoder_fields_absent(
             "signed" => raw.signed.is_some(),
             "scale" => raw.scale.is_some(),
             "offset" => raw.offset.is_some(),
+            "invalid_raw" => raw.invalid_raw.is_some(),
             _ => false,
         };
         if present {
@@ -2005,6 +2067,34 @@ __EXTRA__
             ),
         )
         .is_err());
+    }
+
+    // REQ-024.7 (#424): substitute values load only as a non-empty, unique list that fits the decoder, and only on linear_integer.
+    #[test]
+    fn issue_424_invalid_raw_is_validated_at_load() {
+        let load = |decoder: &str| {
+            let text = valid_document("")
+                .replace("type: opaque_bytes", decoder)
+                .replace("members: [ecu.software_version]", "members: [ecu.other]");
+            let raw = parse_document(Path::new("decoder.yaml"), &text, 2).unwrap();
+            KnowledgeDefinition::from_raw(
+                Path::new("decoder.yaml"),
+                raw.definitions.into_iter().next().unwrap(),
+            )
+        };
+        let linear = "type: linear_integer\n      width_bytes: 1\n      endian: big\n      signed: true\n      scale: 1\n      offset: 0\n      invalid_raw: ";
+        let definition = load(&format!("{linear}[-128, 127]")).unwrap();
+        assert!(matches!(
+            definition.decoder(),
+            KnowledgeDecoder::LinearInteger { invalid_raw, .. } if invalid_raw == &vec![-128, 127]
+        ));
+        for bad in ["[128]", "[-129]", "[]", "[1, 1]"] {
+            assert!(
+                load(&format!("{linear}{bad}")).is_err(),
+                "invalid_raw {bad} must be rejected"
+            );
+        }
+        assert!(load("type: opaque_bytes\n      invalid_raw: [1]").is_err());
     }
 
     #[test]

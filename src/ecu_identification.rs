@@ -469,7 +469,7 @@ mod tests {
         );
         assert_eq!(
             first.knowledge_revision(),
-            "840fb995fc84a332c4b3870220409bc7d0404b98"
+            "7f987378db2828f470d4e1831e9a037fc82412f7"
         );
         assert_eq!(first.knowledge_schema_version(), 2);
         assert_eq!(first.set_id(), STANDARD_UDS_ECU_IDENTIFICATION_SET);
