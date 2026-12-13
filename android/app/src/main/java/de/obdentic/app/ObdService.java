@@ -659,20 +659,31 @@ public final class ObdService extends Service {
     }
     private void fail(int token,Throwable error) {
         if(token!=generation) return;
-        plan.close(); // REQ-057.5: nothing the plan still held for the lost connection runs later
         String text=error.getMessage()==null ? error.toString():error.getMessage();
-        boolean live=mode.equals("live"), established=!sessionAddress.isEmpty(); sessionAddress="";
-        if(established) AppLog.e("conn","session lost: "+text,error);
+        if(!sessionAddress.isEmpty()) AppLog.e("conn","session lost: "+text,error);
         else if(attemptFailures.first(text)) AppLog.e("conn","attempt failed: "+text,error);
         else AppLog.e("conn","attempt failed: "+text+" (repeated, stack trace omitted)"); // REQ-029.9
+        endSession(text,false);
+    }
+    /** REQ-037.4: a gap open for MeasurementGap.idleLimitMs ends the session; the text states only what was observed. */
+    private void idle(int token) {
+        if(token!=generation) return;
+        AppLog.i("conn","no values for "+MeasurementGap.idleLimitMs/1000+" s, disconnecting");
+        endSession(idleNote()+" · Verbindung getrennt",true);
+    }
+    /** The observed condition only; no ignition or vehicle state is claimed. */
+    static String idleNote() { long ms=MeasurementGap.idleLimitMs; return "Keine Messwerte seit "+(ms>=60_000 ? ms/60_000+" min" : ms/1000+" s"); }
+    private void endSession(String text,boolean idle) {
+        plan.close(); // REQ-057.5: nothing the plan still held for the lost connection runs later
+        boolean live=mode.equals("live"), established=!sessionAddress.isEmpty(); sessionAddress="";
         String resume=established && !recordingProfile.equals(AUTO_PROFILE) ? ReconnectPolicy.resumeProfile(recordingProfile) : ""; // REQ-020.8: before the recording closes
         coverageLedgerFinish(); // #340: the core goes away next; store what the run credited
         Link active=transport; transport=null; if(active!=null) active.close(); destroyCore();
-        String notice=coverageSaveNotice(); set("phase","error"); message(text+notice); closeRecording("error",text); if(!notice.isEmpty()) message(text+notice); /* closing the recording says its own message; a ledger that was not stored must stay readable */ gapReset(); // the session ended: no gap carries over (a failed job leaves the session ready and keeps it)
-        long delay=!live ? -1 : established ? policy.lost() : policy.failed(); // REQ-020.3: a lost session, or a failed automatic attempt
+        String notice=coverageSaveNotice(); set("phase","error"); message(text+notice); closeRecording(idle ? "idle" : "error",text); if(!notice.isEmpty()) message(text+notice); /* closing the recording says its own message; a ledger that was not stored must stay readable */ gapReset(); // the session ended: no gap carries over (a failed job leaves the session ready and keeps it)
+        long delay=!live ? -1 : idle ? policy.idle() : established ? policy.lost() : policy.failed(); // REQ-020.3: a lost session, or a failed automatic attempt; REQ-037.4: after a long gap at the long pause
         if(delay < 0) { pendingProfile=""; stopForeground(STOP_FOREGROUND_REMOVE); releaseWakeLock(); return; }
         if(established && !resume.isEmpty()) pendingProfile=resume; // a loss before the resume started keeps the pending profile
-        String note=established ? "Verbindung verloren" : "Adapter nicht erreichbar", blocked=environmentBlocker();
+        String note=idle ? idleNote() : established ? "Verbindung verloren" : "Adapter nicht erreichbar", blocked=environmentBlocker();
         foreground(); // stays a foreground service while waiting, so the retry may start in the background
         if(blocked != null) { policy.block(); message(note+" · "+blocked+" · Automatische Verbindung wartet"); releaseWakeLock(); return; } // REQ-020.9
         schedule(delay,note);
@@ -930,6 +941,7 @@ public final class ObdService extends Service {
                 if(!unsupported) eligible.add(candidate);
             }
             if(live) { gapApply(gap.select(eligible,smartRunning)); gapApply(gap.tick(now)); } // REQ-037.1: Smart retry waits count toward the gap
+            if(live && gap.idleExpired(now)) { idle(token); return; } // REQ-037.4
             if(selected.length()==0 && !(live && gap.active())) return;
             if(live && gap.active()) { semantic=gap.nextProbe(now); wait=gap.probeWait(now); probe=semantic!=null; } // REQ-037.2: during a gap only a previously successful selected signal, at most every 5 s
             else synchronized(due) { semantic=PollSchedule.next(eligible,due,now); wait=PollSchedule.waitMs(eligible,due,now); }
@@ -1023,8 +1035,9 @@ public final class ObdService extends Service {
     private void stopRecordingNow() { closeRecording("stopped",""); }
     private void closeRecording(String reason,String detail) { closeRecording(reason,detail,true); }
     private void closeRecording(String reason,String detail,boolean resumeAuto) {
-        if(reason.equals("disconnected") || reason.equals("error")) coverageBoundary("disconnect"); // REQ-038.9: before the stop event and the end marker
-        if(smartRunning) smartEnd("Aufzeichnung beendet: "+reason+(detail.isEmpty()?"":" ("+detail+")"),reason.equals("disconnected") ? "disconnect" : reason.equals("error") ? "error" : "recording_lost",false); // the stop event precedes session_end
+        boolean ended=reason.equals("disconnected") || reason.equals("idle");
+        if(ended || reason.equals("error")) coverageBoundary("disconnect"); // REQ-038.9: before the stop event and the end marker
+        if(smartRunning) smartEnd("Aufzeichnung beendet: "+reason+(detail.isEmpty()?"":" ("+detail+")"),ended ? "disconnect" : reason.equals("error") ? "error" : "recording_lost",false); // the stop event precedes session_end
         synchronized(recordLock) { for(int i=0;i<2 && fileGap && writer!=null;i++) recordGap("end","stopped"); } // REQ-037.3: this file ends inside the gap; no recovery is claimed (a rotation inside the write continues it, so once more)
         boolean wasAuto=recordingProfile.equals(AUTO_PROFILE);
         recordingProfile=""; synchronized(due) { due.clear(); intervals.clear(); }

@@ -428,7 +428,7 @@ requirements:
       - id: REQ-020.2
         text: When the app starts with a known adapter, automatic connection enabled, Bluetooth on and the required permissions granted, it connects to the known adapter without user action and shows the attempt in the status line.
       - id: REQ-020.3
-        text: After an unexpected connection loss, the app retries connecting to the known adapter after pauses of 2, 5, 10, 30, 60 and 120 seconds and then every 5 minutes until it succeeds or the user stops it, and shows when the next attempt follows.
+        text: After an unexpected connection loss, the app retries connecting to the known adapter after pauses of 2, 5, 10, 30, 60 and 120 seconds and then every 5 minutes until it succeeds or the user stops it, and shows when the next attempt follows; a session ended by a long measurement gap (REQ-037.4) retries every 5 minutes from the start.
       - id: REQ-020.4
         text: "A manual \"Verbindung trennen\", starting the demo or opening a replay stops automatic connection attempts, and none start again until the user connects or the app is started again."
       - id: REQ-020.5
@@ -852,6 +852,8 @@ requirements:
         text: "While a gap is active the app probes a currently selected signal that previously returned a finite value at most once every 5 seconds, rather than continuing the full polling set; during Smart the probe may use a previously selected signal waiting for retry. The first finite result ends the gap and restores normal polling. Selection changes, stop, reconnect, failure, jobs, and extended-session keepalive and cleanup remain safe and responsive; no new vehicle operation or background connection is introduced. Missing and stale trigger values remain unknown, never zero or proof that an event did not occur. Amendment accepted by @frankherchet on 2026-11-24 (#382)."
       - id: REQ-037.3
         text: "Each recorded gap has a timestamped start and, on recovery or recording stop, an end with only the observed outcome, not an inferred ignition state. An open gap is carried into a rotated file so each part is independently understandable. Offline Android replay and the mobile report show the gap without vehicle traffic, older recordings remain readable, and the raw request and response evidence remains available."
+      - id: REQ-037.4
+        text: "When a gap has stayed open for 10 minutes, the app ends the live session: the gap ends with the outcome 'stopped', the recording closes with session_end reason 'idle', the adapter link closes and no further vehicle request is sent, and the status shows 'Keine Messwerte seit 10 min · Verbindung getrennt' without claiming an ignition, adapter or vehicle state. With automatic connection on, the next attempt follows after 5 minutes and then every 5 minutes (REQ-020.3); a successful reconnection starts like any automatic connection (REQ-020.7, REQ-020.8). Decision by @frankherchet on 2026-12-13 (#422)."
 
   - id: REQ-038
     title: Track measurement coverage per vehicle and per Smart run without promising a diagnosis

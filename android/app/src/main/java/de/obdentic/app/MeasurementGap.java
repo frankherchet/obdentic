@@ -16,6 +16,8 @@ public final class MeasurementGap {
     /** The shown headline; the cause stays unknown. */
     public static final String TEXT = "Keine aktuellen Messwerte";
     public static final long START_AFTER_MS = 10_000L, PROBE_EVERY_MS = 5_000L;
+    /** REQ-037.4: an open gap this long ends the live session. A test seam like AppLog.maxBytes. */
+    public static volatile long idleLimitMs = 600_000L;
     public enum Change { NONE, START, RECOVERED, STOPPED }
 
     private final Set<String> succeeded = new HashSet<>(); // signals that returned a finite value in this session
@@ -23,11 +25,14 @@ public final class MeasurementGap {
     private final List<String> smartSignals = new ArrayList<>(); // selected during the current Smart run, including retry waits
     private boolean smart;
     private boolean active;
-    private long windowStart = -1, lastAttemptEnd = -1, lastProbe = -1;
+    private long windowStart = -1, lastAttemptEnd = -1, lastProbe = -1, openedAt = -1;
     private final Set<String> failed = new HashSet<>(); // signals attempted without a finite value since the window was last restarted
     private String lastProbed = "";
 
     public synchronized boolean active() { return active; }
+
+    /** REQ-037.4: the gap has been open for at least {@link #idleLimitMs}; it stays open until stopped. */
+    public synchronized boolean idleExpired(long now) { return active && openedAt >= 0 && now - openedAt >= idleLimitMs; }
 
     /** Fresh initialization: nothing carries over from an earlier session. */
     public synchronized void reset() { succeeded.clear(); eligible = Collections.emptyList(); smartSignals.clear(); smart = false; active = false; lastProbe = -1; lastProbed = ""; restart(); }
@@ -72,8 +77,10 @@ public final class MeasurementGap {
     /** REQ-037.1: Smart retry waits count toward the finite-free interval even with no selected reads. */
     public synchronized Change tick(long now) {
         if (!smart || active || windowStart < 0 || now - windowStart < START_AFTER_MS || candidates().isEmpty()) return Change.NONE;
-        active = true; lastProbe = now; lastProbed = ""; return Change.START;
+        return open(now);
     }
+
+    private Change open(long now) { active = true; openedAt = lastProbe = now; lastProbed = ""; return Change.START; }
 
     /**
      * One attempted read of a selected signal. A gap starts only when the failure window has lasted START_AFTER_MS and every
@@ -95,7 +102,7 @@ public final class MeasurementGap {
         if (smart) return tick(endedAt);
         List<String> known = candidates();
         if (endedAt - windowStart < START_AFTER_MS || known.isEmpty() || !failed.containsAll(known)) return Change.NONE;
-        active = true; lastProbe = endedAt; lastProbed = ""; return Change.START;
+        return open(endedAt);
     }
 
     /** Ends an open gap without recovery (the observation stopped); false when none was open. Previously successful signals are kept. */
