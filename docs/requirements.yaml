@@ -671,7 +671,7 @@ requirements:
       - id: REQ-029.2
         text: The log records service start and stop, every connection attempt with its outcome and reason, reconnect delays, BLE connection, service-discovery and write status codes, diagnostic job start and end with duration and ok flag, and recording start, rotation, end and write failure.
       - id: REQ-029.3
-        text: Every logged exception includes its full stack trace with causes; the real cause of a BLE exchange failure is logged where it is thrown, and an uncaught exception on any thread is logged before the process ends.
+        text: Every logged exception includes its full stack trace with causes (except a repeated connection-attempt failure, REQ-029.9); the real cause of a BLE exchange failure is logged where it is thrown, and an uncaught exception on any thread is logged before the process ends.
       - id: REQ-029.4
         text: A log line never contains a 17-character VIN, a raw adapter command or response (six or more hex bytes in a row) or an unmasked Bluetooth address; such content in a message is replaced by a placeholder.
       - id: REQ-029.5
@@ -682,6 +682,8 @@ requirements:
         text: Every user-visible message of the app, including the reason an action was refused, is also written to the log with the tag "msg"; only the once-per-second countdown to the next automatic attempt is not.
       - id: REQ-029.8
         text: Tester-present cycles (uds.tick) are not logged as jobs; a tick that fails or reports a session error is logged as a warning with the error.
+      - id: REQ-029.9
+        text: A failed connection attempt with the same reason as the previous failed attempt, without an established session in between, is logged as one ERROR line with the reason and without the stack trace; the first failure of each reason and every lost session keep the full stack trace, and the reconnect delay is still logged.
 
   - id: REQ-030
     title: Measure which default-session Knowledge signals answer in the vehicle

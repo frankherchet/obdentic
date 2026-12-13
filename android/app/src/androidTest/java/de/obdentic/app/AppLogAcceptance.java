@@ -84,6 +84,10 @@ final class AppLogAcceptance {
             String failed = allLogs(work); // a seal of the preceding connection may move lines into a sealed file at any moment
             require(failed.contains("ERROR conn attempt failed: Adapter nicht erreichbar") && failed.contains("java.io.IOException: Adapter nicht erreichbar") && failed.contains("at de.obdentic.app"), "REQ-029.3 failed attempt logged with stack trace: " + failed);
             require(failed.contains("INFO reconnect") && failed.contains("next attempt in 2 s"), "REQ-029.2 reconnect delay logged: " + failed);
+            // REQ-029.9: the second attempt fails for the same reason: one line, no second stack trace
+            waitFor(() -> allLogs(work).contains("attempt failed: Adapter nicht erreichbar (repeated, stack trace omitted)") && allLogs(work).contains("next attempt in 5 s"), "repeated failure logged");
+            String repeated = allLogs(work);
+            require(repeated.split("java.io.IOException: Adapter nicht erreichbar", -1).length == 2, "REQ-029.9 only the first failure carries the stack trace: " + repeated);
             SystemClock.sleep(1500);
             String countdown = allLogs(work);
             require(!countdown.contains("neuer Versuch in 1 s"), "REQ-029.7 the once-per-second countdown is not logged: " + countdown);
