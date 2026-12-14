@@ -362,6 +362,7 @@ pub enum Reason {
     ReadError,
     SessionRestricted,
     Implausible,
+    Transitional,
     NonFinite,
     ConditionEnded,
     WarmNotYetReached,
@@ -382,6 +383,7 @@ pub struct Observation {
     /// Decoded numeric value, kept in memory and the private recording only.
     pub value: Option<f64>,
     pub implausible: bool,
+    pub transitional: bool,
 }
 
 /// One input behind a condition evaluation.
@@ -1466,6 +1468,9 @@ fn any_holds(goal: Goal, known: &[Vec<f64>]) -> bool {
 }
 
 fn usable(observation: &Observation) -> Result<f64, Reason> {
+    if observation.transitional {
+        return Err(Reason::Transitional);
+    }
     match (&observation.outcome, observation.value) {
         (Outcome::Decoded(Decoded::Numeric { finite: false }), _) => Err(Reason::NonFinite),
         (Outcome::Decoded(_), Some(value)) if value.is_finite() => {
@@ -1535,6 +1540,7 @@ mod tests {
             outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
             value: Some(value),
             implausible: false,
+            transitional: false,
         }
     }
 
@@ -1545,6 +1551,7 @@ mod tests {
             outcome,
             value: None,
             implausible: false,
+            transitional: false,
         }
     }
 
@@ -1754,6 +1761,7 @@ mod tests {
                         session,
                         outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
                         implausible: false,
+                        transitional: false,
                         static_identity: false,
                         evidence: EvidenceRef("e".into()),
                     }),
@@ -1946,6 +1954,45 @@ mod tests {
         );
         let event = p.plan(secs(15), &ledger);
         assert!(event.events.is_empty());
+    }
+
+    #[test]
+    fn req_060_3_transitional_trigger_is_unknown_and_never_a_release() {
+        let ledger = Ledger::default();
+        let mut p = planner(&["engine.boost_pressure_actual"]);
+        p.record(&Observation {
+            transitional: true,
+            ..ok(PEDAL, 1, 99.0)
+        });
+        let plan = p.plan(secs(1), &ledger);
+        assert_eq!(
+            phase(&plan, Goal::Turbo),
+            Phase::ConditionUnknown(Reason::Transitional)
+        );
+        assert!(!plan
+            .events
+            .iter()
+            .any(|event| event.goal == Some(Goal::Turbo) && event.kind == EventKind::Started));
+
+        p.record(&ok(PEDAL, 2, 99.0));
+        assert_eq!(
+            phase(&p.plan(secs(2), &ledger), Goal::Turbo),
+            Phase::Serving
+        );
+        p.record(&Observation {
+            transitional: true,
+            ..ok(PEDAL, 3, 0.0)
+        });
+        let plan = p.plan(secs(3), &ledger);
+        assert_eq!(
+            phase(&plan, Goal::Turbo),
+            Phase::ConditionUnknown(Reason::Transitional)
+        );
+        assert!(!plan
+            .events
+            .iter()
+            .any(|event| event.goal == Some(Goal::Turbo)
+                && event.reason == Some(Reason::ConditionEnded)));
     }
 
     #[test]
@@ -2724,6 +2771,7 @@ mod tests {
                             session: SessionState::Default,
                             outcome: observation.outcome.clone(),
                             implausible: false,
+                            transitional: false,
                             static_identity: false,
                             evidence: EvidenceRef("e".into()),
                         }),
@@ -3014,6 +3062,7 @@ mod tests {
                                 session: SessionState::Default,
                                 outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
                                 implausible: false,
+                                transitional: false,
                                 static_identity: false,
                                 evidence: EvidenceRef("e".into()),
                             }),
@@ -3269,6 +3318,7 @@ mod tests {
                             session: SessionState::Default,
                             outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
                             implausible: false,
+                            transitional: false,
                             static_identity: false,
                             evidence: EvidenceRef("e".into()),
                         }),
@@ -3440,6 +3490,7 @@ mod tests {
                 session: SessionState::Default,
                 outcome: Outcome::Decoded(Decoded::Numeric { finite: true }),
                 implausible: false,
+                transitional: false,
                 static_identity: false,
                 evidence: EvidenceRef("e".into()),
             }),

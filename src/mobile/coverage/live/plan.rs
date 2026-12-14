@@ -43,6 +43,7 @@ fn reason_token(reason: Reason) -> &'static str {
         Reason::ReadError => "read_error",
         Reason::SessionRestricted => "session_restricted",
         Reason::Implausible => "implausible",
+        Reason::Transitional => "transitional",
         Reason::NonFinite => "non_finite",
         Reason::ConditionEnded => "condition_ended",
         Reason::WarmNotYetReached => "warm_not_yet_reached",
@@ -273,6 +274,7 @@ impl Live {
                     },
                     value,
                     implausible: reading.implausible,
+                    transitional: reading.transitional,
                 });
                 let contexts: Vec<String> = run
                     .planner
@@ -390,6 +392,36 @@ mod tests {
             .iter()
             .filter(|event| event["kind"] == kind)
             .collect()
+    }
+
+    #[test]
+    fn req_060_3_transitional_fact_produces_an_unknown_plan_reason() {
+        let mut live = started(&[]);
+        let pedal = "vehicle.accelerator_pedal_e";
+        let fact = fact_with(
+            RUN,
+            pedal,
+            secs(1),
+            json!({"outcome":"decoded","value_kind":"numeric","finite":true,
+                "transitional":true}),
+        );
+        live.plan_act(
+            "smart.plan.observe",
+            &json!({"fact":fact["result"]["data"],"value":99.0}).to_string(),
+        )
+        .unwrap();
+        let plan = step(&mut live, 1);
+        let turbo = plan["goals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|goal| goal["goal"] == "turbo")
+            .unwrap();
+        assert_eq!(turbo["phase"], "condition_unknown");
+        assert_eq!(turbo["reason"], "transitional");
+        assert!(events(&plan, "started")
+            .iter()
+            .all(|event| event["goal"] != "turbo"));
     }
 
     // REQ-039.21: the action JSON consumed by Live carries both clocks, including nulls.

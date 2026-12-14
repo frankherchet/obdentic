@@ -248,6 +248,11 @@ fn parse(record: &Value) -> Result<Record, Invalid> {
             let flag = |name: &str| data.get(name).and_then(Value::as_bool);
             let implausible =
                 flag("implausible").ok_or_else(|| invalid("implausible is missing"))?;
+            let transitional = match data.get("transitional") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err(invalid("transitional is not a boolean")),
+            };
             let static_identity =
                 flag("static_identity").ok_or_else(|| invalid("static_identity is missing"))?;
             let identity_confirmed = flag("identity_confirmed")
@@ -322,6 +327,7 @@ fn parse(record: &Value) -> Result<Record, Invalid> {
                     session,
                     outcome,
                     implausible,
+                    transitional,
                     static_identity,
                     evidence,
                 }),
@@ -694,6 +700,7 @@ fn latest_json(latest: Option<&Latest>) -> Value {
             ("session_restricted", None, Some(reason.as_str()))
         }
         LatestState::Implausible => ("implausible", None, None),
+        LatestState::Transitional => ("transitional", None, None),
         LatestState::ContextNotFresh => ("context_not_fresh", None, None),
     };
     json!({"state":state,"response_code":code,"reason":reason,
@@ -846,6 +853,10 @@ fn classify(read: &Value, catalog: Option<&KnowledgeCatalog>) -> serde_json::Map
         }
     }
     fields.insert("implausible".into(), json!(implausible));
+    fields.insert(
+        "transitional".into(),
+        json!(data["transitional"].as_bool().unwrap_or(false)),
+    );
     fields.insert("static_identity".into(), json!(static_identity));
     fields.insert("knowledge_revision".into(), json!(revision));
     fields.insert("ecu_target".into(), data["target_id"].clone());
@@ -2098,6 +2109,23 @@ mod tests {
         let set = derive(&[part(records, None)]);
         assert_eq!(set["runs"][0]["coverage_invalid"], false, "{set}");
         assert_eq!(set["runs"][0]["entries"][0]["signal_key"], "engine.rpm");
+    }
+
+    #[test]
+    fn req_060_2_transitional_facts_round_trip_and_old_facts_default_to_false() {
+        let mut old = read("engine.rpm", 1);
+        let (_, reading) = reading_of(&old["result"]["data"]).unwrap();
+        assert!(!reading.transitional);
+
+        old["result"]["data"]["transitional"] = json!(true);
+        let (_, reading) = reading_of(&old["result"]["data"]).unwrap();
+        assert!(reading.transitional);
+
+        let read = json!({"ok":true,"data":{"status":"available","value":42,"transitional":true}});
+        let classified = classify(&read, None);
+        assert_eq!(classified["transitional"], true);
+        let ordinary = classify(&json!({"ok":true,"data":{"value":42}}), None);
+        assert_eq!(ordinary["transitional"], false);
     }
 
     #[test]

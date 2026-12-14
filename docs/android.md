@@ -366,6 +366,13 @@ notice states only that no values arrive. It does not claim that the ignition is
 the adapter or vehicle has disconnected: the cause is not known and the app does not infer it
 (no ignition state is asserted anywhere). Missing and stale trigger values stay unknown, never
 zero and never proof that an event did not occur.
+**Übergangswerte (REQ-060).** For 15 seconds after an observed transition (a Mode 01
+answer "conditions not correct", NRC 0x22, or the first value after reads failed for at
+least 10 seconds or since the session started) every value is shown as
+"Übergangswert · nicht gezählt": it is kept out of the value history (min, max, graph),
+the coverage ledger and the Smart conditions. ECUs send substitute values there, such as
+79.3 °C oil temperature at engine start and stop, whose raw values are also ordinary
+readings. Replay derives the same marks from the recorded order and times.
 When the notice has stayed for 10 minutes (for example with the phone next to the parked
 car), the app ends the session instead of probing on for hours: the gap ends as `stopped`,
 the recording closes with `session_end` reason `idle`, the link closes and the status reads
