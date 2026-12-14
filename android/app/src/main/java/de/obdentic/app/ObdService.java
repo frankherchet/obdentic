@@ -129,6 +129,14 @@ public final class ObdService extends Service {
     public void clearListener(Listener value) { if (listener == value) listener = null; }
     private void changed() { Listener value = listener; if(value != null) main.post(() -> { if(listener == value) value.changed(); }); }
     private static void put(JSONObject object, String key, Object value) { try { object.put(key,value); } catch (JSONException e) { throw new IllegalArgumentException(e); } }
+    /** REQ-060.1: live reads and replayed reads each in their own time order. */
+    private final TransitionWindow transitions=new TransitionWindow(), replayTransitions=new TransitionWindow();
+    /** REQ-060.1: marks data.transitional on a read result; every consumer (display, coverage, Smart) sees the same flag. */
+    static void markTransitional(TransitionWindow window,JSONObject result,long at) {
+        JSONObject negative=result.optJSONObject("negative_response"), data=result.optJSONObject("data");
+        boolean conditionsNotCorrect=negative!=null && negative.optInt("service")==1 && negative.optInt("nrc")==0x22;
+        if(window.observe(conditionsNotCorrect,MeasurementGap.finite(result),at) && data!=null) put(data,"transitional",true);
+    }
     private void set(String key,Object value) { synchronized(stateLock) { put(state,key,value); } changed(); }
     private String phase() { synchronized(stateLock) { return state.optString("phase"); } }
     /** REQ-021: counts messages, so a button can tell that a (possibly identical) message for its action arrived. */
@@ -320,6 +328,7 @@ public final class ObdService extends Service {
         synchronized(stateLock) { put(state,"smart",idleSmart()); put(state,"component",new JSONObject()); put(state,"sessionCandidates",new JSONArray()); put(state,"smartSession",new JSONObject()); gapChanges.clear(); put(state,"gap",idleGap()); }
         smartSessionView=null; replaySessionDecoded=0; replaySessionUndecoded=0;
         gap.reset(); gapOpen=false; gapOutcome=""; gapProbes=0; // REQ-037.2: a fresh initialization starts without a gap and without a history of successful signals
+        transitions.reset(); // REQ-060.1: the first value of the session is a transition
     }
     private void initialize(int token) throws Exception {
         resetSessionData();
@@ -705,6 +714,7 @@ public final class ObdService extends Service {
         if(action.equals("initialize") || action.equals("inventory") || action.equals("ecu.discover")
             || action.equals("uds.enable") || action.equals("uds.disable") || action.equals("knowledge.availability")) diagnosisEpoch++;
         JSONObject result=new JSONObject(NativeCore.execute(core,action,argument));
+        if(action.equals("read") && mode.equals("live")) markTransitional(transitions,result,System.currentTimeMillis()); // REQ-060.1: before the raw record and the coverage fact; the demo vehicle has no transitions
         JSONObject uds=result.optJSONObject("uds");
         if(uds!=null) {
             boolean wasActive; synchronized(stateLock) { JSONObject old=state.optJSONObject("uds"); wasActive=old!=null && old.optBoolean("active"); }
@@ -973,7 +983,7 @@ public final class ObdService extends Service {
             put(row,"semantic",semantic); // the result carries the plain semantic; the row is keyed by the signal id
             JSONArray history = values.containsKey(semantic) ? values.get(semantic).optJSONArray("history") : null;
             if (history == null) history = new JSONArray();
-            if (row.has("value") && !row.has("error") && Double.isFinite(row.optDouble("value",Double.NaN))) {
+            if (row.has("value") && !row.has("error") && !row.optBoolean("transitional") && Double.isFinite(row.optDouble("value",Double.NaN))) { // REQ-060.1: a transitional value is shown, never part of history, min or max
                 JSONObject sample = new JSONObject(); put(sample,"at",row.optLong("timestamp_ms",row.optLong("updatedAt"))); put(sample,"value",row.optDouble("value"));
                 history.put(sample); if(history.length()>300) history.remove(0);
             }
@@ -1219,6 +1229,7 @@ public final class ObdService extends Service {
             File file=recordingFile(filename);
             if(file.length()>64L*1024*1024) throw new IOException("Aufnahme größer als 64 MiB");
             try(BufferedReader input=new BufferedReader(new InputStreamReader(new FileInputStream(file),StandardCharsets.UTF_8))) {
+                replayTransitions.reset(); boolean liveRecording=false;
                 String line; int count=0; boolean headerFound=false, endFound=false; String outcome="", outcomeDetail=""; while((line=input.readLine())!=null && token==generation) {
                     if(endFound) throw new IOException("Daten nach dem Abschlussmarker");
                     if(line.length()>1048576 || ++count>200000) throw new IOException("Aufnahme überschreitet Leselimit");
@@ -1227,12 +1238,14 @@ public final class ObdService extends Service {
                         if(!event.optString("type").equals("session") || !event.optString("schema").equals("OBDENTIC-MOBILE") || event.optInt("version")!=1) throw new IOException("Unbekanntes Aufnahmeformat oder Version");
                         headerFound=true;
                         headerAccepted=true;
+                        liveRecording=event.optString("mode").equals("live");
                     }
                     if(event.optString("action").startsWith("coverage.")) { coverage.put(event); continue; } // validate even when the envelope type is corrupt
                     if(event.optString("type").equals("session_end")) { endFound=true; outcome=event.optString("reason"); outcomeDetail=event.optString("detail"); coverageEnded=outcome; }
                     if(event.optString("type").equals("action")) { String action=event.optString("action"); if(action.equals("smart.set")) { set("replayLegacySmart",true); continue; } JSONObject result=event.optJSONObject("result"); if(result==null) continue;
                         if(action.equals("read")) { JSONObject recorded=result.optJSONObject("data");
                             JSONObject decoded=recorded==null?result:new JSONObject(NativeCore.execute(core,"replay.read",recorded.toString()));
+                            if(liveRecording) markTransitional(replayTransitions,decoded,event.optLong("at")); // REQ-060.1: re-derived from the recorded order and times
                             updateValue(event.optString("argument"),decoded); result=decoded;
                         }
                         else if(action.equals("catalog")) { applyCatalog(result); continue; } // REQ-028.10: automatic files start before the handshake
@@ -1780,7 +1793,7 @@ public final class ObdService extends Service {
         if(report.optString("action").equals("read") && !signal.isEmpty()) {
             smartSessionDue.put(signal,SystemClock.elapsedRealtime()+PollSchedule.DEFAULT_PERIOD_MS);
             JSONObject read=report.optJSONObject("read");
-            if(read!=null && record!=null) { JSONObject fact=new JSONObject(); put(fact,"ok",true); put(fact,"data",read); coverageFact(signal,fact,record,serial); } // REQ-040.9: counts only as a decoded read of the owning ECU, with the states of the read
+            if(read!=null && record!=null) { JSONObject fact=new JSONObject(); put(fact,"ok",true); put(fact,"data",read); markTransitional(transitions,fact,System.currentTimeMillis()); coverageFact(signal,fact,record,serial); } // REQ-040.9: counts only as a decoded read of the owning ECU, with the states of the read
             String effect=report.optString("effect"); JSONObject resolved=report.optJSONObject("resolved");
             if(effect.equals("unsupported") || effect.equals("restricted") || effect.equals("rejected")) smartSessionSettled.add(signal);
             if(resolved!=null && resolved.optString("outcome").equals("signal_only")) smartSessionSettled.add(resolved.optString("signal"));

@@ -142,6 +142,8 @@ pub struct Reading {
     pub outcome: Outcome,
     /// REQ-030.8: flagged implausible; visible, but never counted.
     pub implausible: bool,
+    /// REQ-060.2: taken near an engine transition; visible, but never counted.
+    pub transitional: bool,
     /// Knowledge fact "member of `uds.standard.ecu_identification`" (REQ-038.2). The module does
     /// not load Knowledge.
     pub static_identity: bool,
@@ -280,6 +282,8 @@ pub enum LatestState {
     },
     /// Decoded but flagged implausible: shown with a warning, not counted.
     Implausible,
+    /// Decoded near an engine transition: visible, but not counted.
+    Transitional,
     /// Decoded while a required context reading was not fresh: not counted.
     ContextNotFresh,
 }
@@ -598,6 +602,7 @@ impl SmartRun {
             context: reading.context.clone(),
         };
         let usable = !reading.implausible
+            && !reading.transitional
             && match reading.outcome {
                 Outcome::Decoded(Decoded::Numeric { finite }) => finite,
                 Outcome::Decoded(Decoded::Text { nonempty }) => reading.static_identity && nonempty,
@@ -739,6 +744,7 @@ impl SmartRun {
 
     fn state_of(reading: &Reading, fresh: bool) -> LatestState {
         match &reading.outcome {
+            Outcome::Decoded(_) if reading.transitional => LatestState::Transitional,
             Outcome::Decoded(Decoded::Numeric { finite: false }) => LatestState::Error {
                 reason: "non_finite_value".into(),
             },
@@ -959,6 +965,7 @@ mod tests {
             session: SessionState::Default,
             outcome,
             implausible: false,
+            transitional: false,
             static_identity: false,
             evidence: EvidenceRef("evidence".into()),
         }
@@ -1287,6 +1294,31 @@ mod tests {
                 .latest_state(&key("engine.rpm", "baseline")),
             LatestState::Implausible
         );
+    }
+
+    #[test]
+    fn req_060_2_a_transitional_reading_is_visible_but_breaks_the_segment() {
+        let transitional = Reading {
+            transitional: true,
+            ..reading("engine.rpm", "baseline", numeric())
+        };
+        let mut facts = samples("engine.rpm", "baseline", &[0, 10]);
+        facts.push(fact(RUN, 20, false, FactBody::Reading(transitional)));
+        let flagged = baseline_run(&facts);
+        let flagged_entry = entry(flagged.ledger(), "engine.rpm", "baseline");
+        assert_eq!(flagged_entry.qualifying_samples, 2);
+        assert_eq!(flagged_entry.valid_time, secs(10));
+        assert_eq!(
+            flagged_entry.latest.as_ref().unwrap().state,
+            LatestState::Transitional
+        );
+
+        facts.push(sample("engine.rpm", "baseline", 30));
+        let run = baseline_run(&facts);
+        let entry = entry(run.ledger(), "engine.rpm", "baseline");
+        assert_eq!(entry.qualifying_samples, 3);
+        assert_eq!(entry.valid_time, secs(10));
+        assert_eq!(entry.longest_segment, secs(10));
     }
 
     #[test]

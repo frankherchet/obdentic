@@ -167,7 +167,7 @@ final class MeasurementGapAcceptance {
     private static final class Link implements ObdService.Link {
         static final class Sent { final long mono, wall; final String cmd; final boolean answered; Sent(long mono, long wall, String cmd, boolean answered) { this.mono = mono; this.wall = wall; this.cmd = cmd; this.answered = answered; } }
         final ObdService.Link delegate; final List<Sent> data = Collections.synchronizedList(new ArrayList<>()); final List<String> commands = Collections.synchronizedList(new ArrayList<>());
-        final Set<String> silent = ConcurrentHashMap.newKeySet(); volatile boolean silentAll; volatile int unsupportedPid = -1;
+        final Set<String> silent = ConcurrentHashMap.newKeySet(); volatile boolean silentAll, conditionsNotCorrect; volatile int unsupportedPid = -1;
         Link(ObdService.Link delegate) { this.delegate = delegate; }
         public boolean isOpen() { return delegate.isOpen(); }
         public void close() { delegate.close(); }
@@ -182,6 +182,7 @@ final class MeasurementGapAcceptance {
             boolean read = compact.matches("01[0-9A-F]{2}") && !SUPPORT_PIDS.contains(compact.substring(2)) && !compact.equals("0101"); // 0101 belongs to inventory jobs, not to the polled selection
             if (!read) return delegate.exchange(command, timeoutMs);
             if (silentAll || silent.contains(compact.substring(2))) { data.add(new Sent(mono, wall, compact, false)); return "NO DATA\r>"; }
+            if (conditionsNotCorrect) { data.add(new Sent(mono, wall, compact, false)); return "7E8 03 7F 01 22\r>"; }
             String response = delegate.exchange(command, timeoutMs);
             data.add(new Sent(mono, wall, compact, response.contains(" 41 " + compact.substring(2))));
             return response;
@@ -387,6 +388,7 @@ final class MeasurementGapAcceptance {
             legacyReplay(service, context);
             require(finalTraffic(links) == traffic, "an old recording opens without any adapter traffic");
             idleLimit(service, dir, links);
+            transitional(service, links);
         } finally {
             MeasurementGap.idleLimitMs = 600_000L;
             service.rotateMs = savedRotateMs; service.rotateBytes = savedRotateBytes;
@@ -434,6 +436,40 @@ final class MeasurementGapAcceptance {
         service.disconnect(); service.setAutoConnect(false);
         MeasurementGap.idleLimitMs = 600_000L;
     }
+
+    /** REQ-060.1 at the phone seam: values right after the session start and after a 'conditions not correct' answer are shown but stay out of the history (min/max). */
+    private static void transitional(ObdService service, List<Link> links) throws Exception {
+        service.setAutoConnect(false);
+        service.connect(ADAPTER);
+        waitFor(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"), "ready live session for transitions", 30_000);
+        Link link = links.get(links.size() - 1);
+        select(service, RPM);
+        waitFor(() -> finiteValue(service, RPM) != null && history(service, RPM) > 0, "first value", 15_000);
+        require(!row(service, RPM).optBoolean("transitional"), "REQ-060.1 a session that answers at once has no transition: " + row(service, RPM));
+        link.silentAll = true;
+        SystemClock.sleep(11_000);
+        int quiet = history(service, RPM);
+        link.silentAll = false;
+        waitFor(() -> finiteValue(service, RPM) != null && row(service, RPM).optBoolean("transitional"), "a transitional value after 11 s of failed reads", 15_000);
+        require(history(service, RPM) == quiet, "REQ-060.1 the first values after a pause are shown but not in the history: " + row(service, RPM));
+        waitFor(() -> !row(service, RPM).optBoolean("transitional") && history(service, RPM) > quiet, "the window ends after 15 s", 25_000);
+        link.conditionsNotCorrect = true;
+        waitFor(() -> String.valueOf(row(service, RPM).optString("error")).contains("7F 01 22"), "a conditions-not-correct answer", 10_000);
+        int before = history(service, RPM);
+        link.conditionsNotCorrect = false;
+        waitFor(() -> finiteValue(service, RPM) != null && row(service, RPM).optBoolean("transitional"), "a transitional value after the NRC 0x22 answer", 10_000);
+        SystemClock.sleep(3_000);
+        require(row(service, RPM).optBoolean("transitional") && history(service, RPM) == before, "REQ-060.1 values after the answer are shown but not counted: " + history(service, RPM) + " vs " + before);
+        require(MainActivity.TRANSITIONAL.equals("Übergangswert · nicht gezählt"), "the Live tile names it");
+        waitFor(() -> !row(service, RPM).optBoolean("transitional") && history(service, RPM) > before, "counted again after the window", 25_000);
+        service.disconnect();
+    }
+    private static JSONObject row(ObdService service, String semantic) {
+        JSONArray values = service.snapshot().optJSONArray("values");
+        for (int i = 0; values != null && i < values.length(); i++) if (semantic.equals(values.optJSONObject(i).optString("semantic"))) return values.optJSONObject(i);
+        return new JSONObject();
+    }
+    private static int history(ObdService service, String semantic) { JSONArray h = row(service, semantic).optJSONArray("history"); return h == null ? 0 : h.length(); }
 
     /** REQ-037.3: a recording made before this feature (no gap events) opens as before and shows no gap. */
     private static void legacyReplay(ObdService service, Context context) throws Exception {

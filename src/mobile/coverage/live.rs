@@ -219,6 +219,7 @@ fn latest_state(state: &LatestState) -> (&'static str, Option<u8>, Option<&str>)
         LatestState::Gap => ("gap", None, None),
         LatestState::SessionRestricted { reason } => ("session_restricted", None, Some(reason)),
         LatestState::Implausible => ("implausible", None, None),
+        LatestState::Transitional => ("transitional", None, None),
         LatestState::ContextNotFresh => ("context_not_fresh", None, None),
     }
 }
@@ -297,6 +298,7 @@ fn import_latest(value: &Value) -> Option<Latest> {
         "gap" => LatestState::Gap,
         "session_restricted" => LatestState::SessionRestricted { reason: reason()? },
         "implausible" => LatestState::Implausible,
+        "transitional" => LatestState::Transitional,
         "context_not_fresh" => LatestState::ContextNotFresh,
         _ => return None,
     };
@@ -464,6 +466,24 @@ mod tests {
             .iter()
             .find(|entry| entry["signal_key"] == signal)
             .unwrap_or_else(|| panic!("no entry for {signal}"))
+    }
+
+    #[test]
+    fn req_060_2_transitional_snapshot_and_vehicle_export_are_readable() {
+        let mut live = Live::default();
+        live.act("coverage.live.start", &start_arg(RUN, &empty_vehicle()))
+            .unwrap();
+        let mut fact = rpm(RUN, 1);
+        fact["result"]["data"]["transitional"] = json!(true);
+        feed(&mut live, &fact).unwrap();
+
+        let snapshot = live.act("coverage.live.snapshot", "{}").unwrap();
+        let latest = &entry(&snapshot["run"], "engine.rpm")["latest"];
+        assert_eq!(latest["state"], "transitional");
+        assert_eq!(latest["reason"], Value::Null);
+        let exported = export_of(&mut live);
+        let imported = import(&exported).unwrap();
+        assert_eq!(export(&imported), exported);
     }
 
     #[test]

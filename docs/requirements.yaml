@@ -1803,3 +1803,22 @@ requirements:
         text: "Failure condition a diagnosis is already running when another start is requested → back on track: No second diagnosis starts; the request opens the running one."
       - id: REQ-059.4
         text: "Normal flow: Only Abbrechen in the window stops a running diagnosis. After the end the window shows the outcome, the finding and its evidence below the steps; the whole list can be copied as text. A run that ended while its window was closed stays viewable through 'Letzte Diagnose ansehen' until the next diagnosis starts."
+
+  - id: REQ-060
+    title: Do not count readings taken right after an observed engine start or stop transition
+    type: functional
+    priority: should
+    status: accepted
+    source: "Decision by @frankherchet on 2026-12-14 (#424, variant 1): ECU substitute values at start/stop need context, not a raw value"
+    depends_on: [REQ-024, REQ-037, REQ-038, REQ-039]
+    description: >
+      Real recordings show substitute values (oil temperature 79.3 °C, speed 255 km/h) for a few seconds around
+      engine start and stop. Their raw values are also ordinary readings, so the app marks every reading of that
+      short window instead. The window is derived only from observed answers, never from an assumed ignition state.
+    acceptance:
+      - id: REQ-060.1
+        text: "Normal flow: A value read within 15 seconds after a transition is transitional. A transition is a Mode 01 answer with NRC 0x22 (conditions not correct) or the first value after failed reads that started the session or followed the last value by at least 10 seconds (a slow selection without failed reads is no pause, a session that answers at once has no transition). Live and in replay of a live recording (from the recorded order and times; never in the demo) the value is shown with 'Übergangswert · nicht gezählt' but is not added to the value history, so it never enters min, max or the graph; the raw response stays in the recording."
+      - id: REQ-060.2
+        text: "Normal flow: The coverage fact of a transitional reading carries transitional true; the ledger shows it as the latest state 'transitional' but it adds no samples or measured time, never makes a context reading fresh and ends a running segment like an implausible reading. Recorded facts without the field are read as not transitional."
+      - id: REQ-060.3
+        text: "Normal flow: A transitional reading is an unknown Smart condition input with the reason 'transitional': it never starts a goal, never counts as a crossing or release and never extends a measurement toward a context goal."
