@@ -1100,7 +1100,7 @@ requirements:
       consumers; they do not create a vehicle capability or a model client.
     acceptance:
       - id: REQ-041.1
-        text: "The versioned tool interface exposes only vehicle information from the current known session, a list of available semantic signals, a single signal read, a stored and pending DTC scan, and inspection of a recording selected by the user. Vehicle information and signal listing do not initiate inventory or other vehicle traffic."
+        text: "The versioned tool interface exposes only vehicle information from the current known session, a list of available semantic signals, a single signal read, a bounded recording of several signals (REQ-061), a stored and pending DTC scan, and inspection of a recording selected by the user. Vehicle information and signal listing do not initiate inventory or other vehicle traffic."
       - id: REQ-041.2
         text: "Signal listing gives each currently available standard or Knowledge-backed signal an opaque identifier bound to the current session; a signal read accepts only an identifier issued for that session and never a diagnostic address, DID, raw request, payload, polling rate or session command."
       - id: REQ-041.3
@@ -1110,7 +1110,7 @@ requirements:
       - id: REQ-041.5
         text: "A tool that would change a restricted diagnostic session is refused before it sends vehicle traffic; existing safety cleanup after an error remains permitted."
       - id: REQ-041.6
-        text: "One diagnosis starts at most 100 live signal reads and one DTC scan; after 30 minutes from its start or after cancellation it starts no further live work and returns a typed budget or cancellation outcome (amended #416; previously 20 reads and 60 seconds). An exchange already in progress may finish under its existing transport timeout."
+        text: "One diagnosis starts at most 100 live signal reads and one DTC scan; after 30 minutes from its start or after cancellation it starts no further live work and returns a typed budget or cancellation outcome (amended #416; previously 20 reads and 60 seconds). Reads of a signal recording (REQ-061) are bounded by its duration instead and do not count toward the 100. An exchange already in progress may finish under its existing transport timeout."
       - id: REQ-041.7
         text: "When the vehicle is disconnected or the session owner is busy, or a requested signal or job is unavailable or unsupported, the tool returns the corresponding typed outcome without starting that work."
       - id: REQ-041.8
@@ -1822,3 +1822,33 @@ requirements:
         text: "Normal flow: The coverage fact of a transitional reading carries transitional true; the ledger shows it as the latest state 'transitional' but it adds no samples or measured time, never makes a context reading fresh and ends a running segment like an implausible reading. Recorded facts without the field are read as not transitional."
       - id: REQ-060.3
         text: "Normal flow: A transitional reading is an unknown Smart condition input with the reason 'transitional': it never starts a goal, never counts as a crossing or release and never extends a measurement toward a context goal."
+
+  - id: REQ-061
+    title: Let the live diagnosis record chosen signals for a while and wait for the summary
+    type: functional
+    priority: should
+    status: accepted
+    source: "Owner decisions 2026-12-04 (#417): the model sets the duration, at most 10 minutes; read-only; keeps running when the window is left"
+    depends_on: [REQ-041, REQ-045, REQ-051, REQ-058, REQ-059, REQ-060]
+    description: >
+      Single reads cannot show a warm-up or a motorway section. ChatGPT may ask the app to record signals it chose from
+      the signal list; the model request loop pauses until the recording ends and then receives one compact summary per
+      signal. The signals join the normal live polling of the one session owner: no second reader, no new vehicle
+      operation and no polling rate chosen by the model.
+    acceptance:
+      - id: REQ-061.1
+        text: "Normal flow: The live tool signal_record takes 1 to 8 different signal ids issued by signal_list and a duration in seconds. The core checks ids, session and diagnosis like signal_read and sends nothing itself; the chosen signals are then read by the normal live polling next to the selected ones, which stay unchanged. No model request is sent until the recording ends."
+      - id: REQ-061.2
+        text: "Normal flow: Afterwards the model receives per signal, as one numbered fact in the closed projection: semantic, unit, recorded seconds, number of counted samples, minimum and maximum with their second since the start, mean, first and last value, and the linear trend per minute, plus the number of failed reads and of transitional values. Transitional (REQ-060) values are never part of a sample, minimum, maximum, mean or trend. A signal without a counted sample is reported with zero samples and no values."
+      - id: REQ-061.3
+        text: "Normal flow: The app limits the duration to 10 to 600 seconds and to the remaining diagnosis time minus 60 seconds for the answer; the summary states the seconds actually recorded. With less than 70 seconds left the tool returns budget_exhausted without recording."
+      - id: REQ-061.4
+        text: "Normal flow: The agent window shows one running line with the number of signals and the elapsed and total recording time; leaving the window does not stop the recording (REQ-059.2)."
+      - id: REQ-061.5
+        text: "Normal flow: All TX/RX of the recording is in the local diagnosis capture and, when one is running, in the current recording; the evidence reference of every summary fact resolves to the capture event that holds the complete summary. Signal keys, responders and timestamps of the wall clock stay local."
+      - id: REQ-061.6
+        text: "Failure condition unknown, expired, unavailable, repeated or more than 8 signals, or a read that would end an extended session → try again: The tool returns a typed refusal for the model before any traffic; the diagnosis goes on."
+      - id: REQ-061.7
+        text: "Failure condition the user cancels, the session disconnects or changes, or the capture fails while recording → safe stop: The recording ends within one second plus a running exchange, the additional signals are no longer read, no summary is sent to the model and the diagnosis ends with the existing outcome."
+      - id: REQ-061.8
+        text: "Failure condition another job holds the adapter while recording → back on track: The recording neither stops nor extends; the summary covers what was read, and it is built once the job has ended."

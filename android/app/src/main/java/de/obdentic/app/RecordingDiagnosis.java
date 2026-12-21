@@ -27,6 +27,13 @@ public final class RecordingDiagnosis {
     private static final java.util.regex.Pattern EMPTY_OBJECT = java.util.regex.Pattern.compile("[ \\t\\r\\n]*\\{[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
     private static final java.util.regex.Pattern LIVE_READ_ARGS = java.util.regex.Pattern.compile(
         "[ \\t\\r\\n]*\\{[ \\t\\r\\n]*\"signal\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\"(signal[1-9][0-9]{0,5})\"[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
+    /** REQ-061: syntactically closed; the number of signals and the duration are judged after this, with a typed answer. */
+    private static final String RECORD_IDS = "\"signals\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\\[[ \\t\\r\\n]*(?:\"signal[1-9][0-9]{0,5}\"(?:[ \\t\\r\\n]*,[ \\t\\r\\n]*\"signal[1-9][0-9]{0,5}\")*+)?[ \\t\\r\\n]*\\]",
+        RECORD_SECONDS = "\"seconds\"[ \\t\\r\\n]*:[ \\t\\r\\n]*(?:0|[1-9][0-9]{0,5})", COMMA = "[ \\t\\r\\n]*,[ \\t\\r\\n]*";
+    private static final java.util.regex.Pattern LIVE_RECORD_ARGS = java.util.regex.Pattern.compile(
+        "[ \\t\\r\\n]*\\{[ \\t\\r\\n]*(?:" + RECORD_IDS + COMMA + RECORD_SECONDS + "|" + RECORD_SECONDS + COMMA + RECORD_IDS + ")[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
+    /** REQ-061.3: shortest and longest recording, and the diagnosis time kept for the answer. */
+    static final long RECORD_MIN_S = 10, RECORD_MAX_S = 600, ANSWER_RESERVE_MS = 60_000;
     private static final long TIME_MS = 30 * 60_000;
 
     /** #413: an audit append at least this slow is shown as its own warning line. */
@@ -58,10 +65,15 @@ public final class RecordingDiagnosis {
         void finished(String status, String finding, JSONArray evidence);
     }
 
+    public interface RecordProgress {
+        void update(long elapsedSeconds, long durationSeconds);
+    }
+
     public interface LiveSource {
         String gate();
         JSONObject begin(long deadlineMs) throws Exception;
-        AgentAuditSession.ToolResult tool(String name, String args) throws Exception;
+        /** @param progress seconds a signal recording has run so far, called on the calling thread (REQ-061.4) */
+        AgentAuditSession.ToolResult tool(String name, String args, RecordProgress progress) throws Exception;
         void stop();
         void close();
     }
@@ -390,7 +402,19 @@ public final class RecordingDiagnosis {
                                         }
                                         nativeArgs = new JSONObject().put("signal", id).toString();
                                     }
-                                    result[0] = live.tool(name, nativeArgs);
+                                    if ("signal_record".equals(name)) {
+                                        JSONObject asked = recordRequest(args);
+                                        if (asked.has("outcome")) {
+                                            result[0] = new AgentAuditSession.ToolResult(asked, null, null);
+                                            return result[0];
+                                        }
+                                        nativeArgs = asked.toString();
+                                        String running = toolTitle(name, args) + " · " + asked.getJSONArray("signals").length() + " Signale · ";
+                                        result[0] = live.tool(name, nativeArgs, (seconds, total) -> emit(toolStep, Step.RUNNING,
+                                            running + clock(seconds) + " von " + clock(total), "Argumente: " + args, true));
+                                        return result[0];
+                                    }
+                                    result[0] = live.tool(name, nativeArgs, (seconds, total) -> { });
                                     return result[0];
                                 } catch (AgentAuditSession.ModelFailure e) {
                                     toolFailure.set(e.outcome);
@@ -429,12 +453,15 @@ public final class RecordingDiagnosis {
                         }
                         liveFacts.add(name, result[0]);
                     }
-                    String callId = item.optString("call_id");
-                    if (!CALL_ID.matcher(callId).matches()) callId = "call" + proposals;
-                    history.put(new JSONObject().put("type", "function_call").put("call_id", callId).put("namespace", namespace)
-                        .put("name", name).put("arguments", args));
-                    history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
-                        .put("output", (live == null ? facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
+                    // A refused recording is visible as a typed outcome in sharing, not as echoed arguments.
+                    if (!("signal_record".equals(name) && "refused".equals(produced.optString("outcome")))) {
+                        String callId = item.optString("call_id");
+                        if (!CALL_ID.matcher(callId).matches()) callId = "call" + proposals;
+                        history.put(new JSONObject().put("type", "function_call").put("call_id", callId).put("namespace", namespace)
+                            .put("name", name).put("arguments", args));
+                        history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
+                            .put("output", (live == null ? facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
+                    }
                     called = true;
                     calls++;
                     if (live != null && "busy".equals(result[0].local.optString("outcome"))) busyCalls++;
@@ -492,8 +519,23 @@ public final class RecordingDiagnosis {
     private boolean validLiveCall(String name, String args) {
         if ("vehicle_info".equals(name) || "signal_list".equals(name) || "dtc_scan".equals(name))
             return EMPTY_OBJECT.matcher(args).matches();
+        if ("signal_record".equals(name)) return LIVE_RECORD_ARGS.matcher(args).matches();
         if (!"signal_read".equals(name)) return false;
         return LIVE_READ_ARGS.matcher(args).matches();
+    }
+
+    /** REQ-061.3/.6: the request for the core with its own ids and the limited duration, or the typed answer why nothing is recorded. */
+    private JSONObject recordRequest(String args) throws JSONException {
+        JSONObject asked = new JSONObject(args), refused = new JSONObject().put("tool", "signal_record").put("outcome", "refused");
+        JSONArray ids = new JSONArray(), aliases = asked.getJSONArray("signals");
+        if (aliases.length() < 1 || aliases.length() > 8) return refused.put("reason", "malformed_arguments");
+        for (int i = 0; i < aliases.length(); i++) {
+            String id = liveFacts.ids.get(aliases.getString(i));
+            if (id == null) return refused.put("reason", "unknown_signal");
+            ids.put(id);
+        }
+        long seconds = Math.max(RECORD_MIN_S, Math.min(RECORD_MAX_S, asked.getLong("seconds")));
+        return new JSONObject().put("signals", ids).put("seconds", seconds);
     }
 
     private boolean liveRequestStillCurrent(String approved, JSONArray history, boolean hasFacts) {
@@ -506,7 +548,7 @@ public final class RecordingDiagnosis {
 
     private JSONObject liveRequest(JSONArray history, boolean hasFacts, JSONObject sharing) throws JSONException {
         JSONArray tools = new JSONArray();
-        for (String name : new String[]{"vehicle_info", "signal_list", "signal_read", "dtc_scan"}) {
+        for (String name : new String[]{"vehicle_info", "signal_list", "signal_read", "signal_record", "dtc_scan"}) {
             boolean read = "signal_read".equals(name);
             JSONObject properties = new JSONObject();
             JSONArray required = new JSONArray();
@@ -514,8 +556,17 @@ public final class RecordingDiagnosis {
                 properties.put("signal", new JSONObject().put("type", "string").put("description", "Opaque id from signal_list"));
                 required.put("signal");
             }
+            boolean record = "signal_record".equals(name);
+            if (record) {
+                properties.put("signals", new JSONObject().put("type", "array").put("items", new JSONObject().put("type", "string"))
+                    .put("description", "1 to 8 different opaque ids from signal_list"));
+                properties.put("seconds", new JSONObject().put("type", "integer").put("description", "Duration, 10 to 600 seconds"));
+                required.put("signals").put("seconds");
+            }
             tools.put(new JSONObject().put("type", "function").put("name", name).put("strict", true)
-                .put("description", "Read only current session semantic information.")
+                .put("description", record
+                    ? "Record chosen signals of the current session for a while and return one summary per signal (min, max, mean, first, last, trend). Blocks until the time is over."
+                    : "Read only current session semantic information.")
                 .put("parameters", new JSONObject().put("type", "object").put("properties", properties)
                     .put("required", required).put("additionalProperties", false)));
         }
@@ -524,7 +575,7 @@ public final class RecordingDiagnosis {
             .put("parallel_tool_calls", true).put("tool_choice", hasFacts ? "auto" : "required")
             .put("tools", new JSONArray().put(new JSONObject().put("type", "namespace").put("name", "live")
                 .put("description", "Read the current session without mutation.").put("tools", tools)))
-            .put("input", input).put("instructions", "Antworte auf Deutsch. Du arbeitest in mehreren Schritten; deine früheren Aufrufe und ihre Ergebnisse stehen im Verlauf, rufe ein Werkzeug nicht erneut auf, dessen Ergebnis schon vorliegt. Üblich: vehicle_info und signal_list je einmal, dann gezielt mehrere signal_read in einer Antwort, dann dtc_scan einmal. Liefert ein Werkzeug busy, war der Adapter belegt; lies später erneut. Nutze nur die Fakten aus dem Verlauf; ob ein Wert aktuell ist, sagt die letzte Faktenmeldung (freshness). Gib zum Schluss ein JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste der Belegnummern) zurück. Unterscheide Messung und Schlussfolgerung; unbekannte oder alte Werte beweisen keinen gesunden Zustand. Erfinde keine Belege.");
+            .put("input", input).put("instructions", "Antworte auf Deutsch. Du arbeitest in mehreren Schritten; deine früheren Aufrufe und ihre Ergebnisse stehen im Verlauf, rufe ein Werkzeug nicht erneut auf, dessen Ergebnis schon vorliegt. Üblich: vehicle_info und signal_list je einmal, dann gezielt mehrere signal_read in einer Antwort, dann dtc_scan einmal. Wenn ein Verlauf nötig ist (Warmlauf, Autobahn, Leerlauf), zeichne mit signal_record bis zu 8 Signale für eine selbst gewählte Dauer von 10 bis 600 Sekunden auf; du bekommst je Signal eine Zusammenfassung, Sekundenangaben zählen ab Aufnahmestart. Liefert ein Werkzeug busy, war der Adapter belegt; lies später erneut. Nutze nur die Fakten aus dem Verlauf; ob ein Wert aktuell ist, sagt die letzte Faktenmeldung (freshness). Gib zum Schluss ein JSON-Objekt mit findings, uncertainty und missing_evidence (Text) und evidence (Liste der Belegnummern) zurück. Unterscheide Messung und Schlussfolgerung; unbekannte oder alte Werte beweisen keinen gesunden Zustand. Erfinde keine Belege.");
     }
 
     private static String formatFinding(String text, JSONObject shared) {
@@ -581,6 +632,7 @@ public final class RecordingDiagnosis {
             case "vehicle_info": return "Fahrzeuginfos lesen";
             case "signal_list": return "Signalliste lesen";
             case "dtc_scan": return "Fehlerspeicher lesen";
+            case "signal_record": return "Signale aufzeichnen";
             case TOOL: return "Aufnahme auslesen";
             case "signal_read":
                 java.util.regex.Matcher read = LIVE_READ_ARGS.matcher(args);
@@ -612,6 +664,12 @@ public final class RecordingDiagnosis {
                 Object value = local.opt("value");
                 return value instanceof Number ? semantic + " = " + value + " " + local.optString("unit") : semantic + " ohne Wert";
             }
+            case "signal_record": {
+                JSONArray signals = local.optJSONArray("signals");
+                int samples = 0;
+                for (int i = 0; signals != null && i < signals.length(); i++) samples += signals.optJSONObject(i).optInt("samples");
+                return (signals == null ? 0 : signals.length()) + " Signale · " + clock(local.optLong("seconds")) + " · " + samples + " Messwerte";
+            }
             case "dtc_scan": {
                 int codes = 0;
                 for (String category : new String[]{"stored", "pending"}) {
@@ -634,6 +692,7 @@ public final class RecordingDiagnosis {
         try { return json.toString(2); } catch (JSONException e) { return json.toString(); }
     }
     private static String kib(int bytes) { return bytes < 1024 ? bytes + " B" : String.format(java.util.Locale.GERMANY, "%.1f KiB", bytes / 1024.0); }
+    private static String clock(long seconds) { return seconds / 60 + ":" + String.format(java.util.Locale.ROOT, "%02d", seconds % 60) + " min"; }
     private static String seconds(long millis) { return String.format(java.util.Locale.GERMANY, "%.1f s", millis / 1000.0); }
 
     /** #416: responses whose every call met another job before the diagnosis ends with "busy", and the wait between them. */

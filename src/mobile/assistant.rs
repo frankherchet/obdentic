@@ -179,6 +179,7 @@ impl<E: Exchange> MobileCore<E> {
             Ok(Call::VehicleInfo) => self.vehicle_info(),
             Ok(Call::SignalList) => self.signal_list(),
             Ok(Call::SignalRead { signal }) => self.signal_read(&signal),
+            Ok(Call::SignalRecord { signals, seconds }) => self.signal_record(&signals, seconds),
             Ok(Call::DtcScan) => self.dtc_scan_tool(),
             Ok(Call::RecordingInspect) => self.recording_inspect(),
         }
@@ -359,16 +360,16 @@ impl<E: Exchange> MobileCore<E> {
             && !self.uds_target_matches(&resolved.candidate))
     }
 
-    fn signal_read(&mut self, signal: &str) -> Value {
-        let tool = Tool::SignalRead;
+    /// The listed signal behind an id, or the typed answer why no live read of it may start. Sends nothing.
+    fn live_signal(&mut self, tool: Tool, signal: &str) -> Result<Listed, Value> {
         if let Some(gate) = self.session_gate(tool) {
-            return gate;
+            return Err(gate);
         }
         if self.assistant.diagnosis.is_none() {
-            return tools::refused(
+            return Err(tools::refused(
                 Some(tool),
                 &Refusal::new(Reason::NoDiagnosis, "start a diagnosis before live reads"),
-            );
+            ));
         }
         let listing = self.eligible_signals();
         let key = match self
@@ -377,42 +378,64 @@ impl<E: Exchange> MobileCore<E> {
             .resolve(signal, listing.iter().map(|listed| listed.semantic.clone()))
         {
             Ok(key) => key.to_owned(),
-            Err(refusal) => return tools::refused(Some(tool), &refusal),
+            Err(refusal) => return Err(tools::refused(Some(tool), &refusal)),
         };
         // An issued id never becomes another signal: when its signal stopped being readable it is unavailable.
-        let Some(listed) = listing.iter().find(|listed| listed.key == key) else {
-            return tools::failure(
+        let Some(listed) = listing.into_iter().find(|listed| listed.key == key) else {
+            return Err(tools::failure(
                 Some(tool),
                 Outcome::Unavailable,
                 "no_longer_available",
                 "the signal is not available in this session any more",
-            );
+            ));
         };
         match self.read_would_change_session(&listed.key) {
-            Ok(false) => {}
-            Ok(true) => {
-                return tools::refused(
-                    Some(tool),
-                    &Refusal::new(
-                        Reason::SessionChange,
-                        "this read would end the active extended session",
-                    ),
-                )
-            }
-            Err(error) => {
-                return tools::failure(
-                    Some(tool),
-                    Outcome::Unavailable,
-                    "unavailable",
-                    &detail(&error),
-                )
-            }
+            Ok(false) => Ok(listed),
+            Ok(true) => Err(tools::refused(
+                Some(tool),
+                &Refusal::new(
+                    Reason::SessionChange,
+                    "this read would end the active extended session",
+                ),
+            )),
+            Err(error) => Err(tools::failure(
+                Some(tool),
+                Outcome::Unavailable,
+                "unavailable",
+                &detail(&error),
+            )),
         }
+    }
+
+    fn signal_read(&mut self, signal: &str) -> Value {
+        let tool = Tool::SignalRead;
+        let listed = match self.live_signal(tool, signal) {
+            Ok(listed) => listed,
+            Err(answer) => return answer,
+        };
         if let Some(stop) = self.admit(|diagnosis, now, cancel| diagnosis.admit_read(now, cancel)) {
             return stop_outcome(tool, stop);
         }
         let read = self.read_outcome(&listed.key);
-        self.answer_read(signal, listed, read)
+        self.answer_read(signal, &listed, read)
+    }
+
+    /// REQ-061.1: checks a signal recording and names the keys to read. It sends nothing: the platform adds
+    /// the keys to its normal polling, whose `read` actions are the user's own.
+    fn signal_record(&mut self, signals: &[String], seconds: u64) -> Value {
+        let tool = Tool::SignalRecord;
+        let mut admitted = Vec::with_capacity(signals.len());
+        for signal in signals {
+            match self.live_signal(tool, signal) {
+                Ok(listed) => admitted.push(json!({"id":signal,"key":listed.key,
+                    "semantic":listed.semantic,"unit":listed.info["unit"]})),
+                Err(answer) => return answer,
+            }
+        }
+        if let Some(stop) = self.admit(|diagnosis, now, cancel| diagnosis.check(now, cancel)) {
+            return stop_outcome(tool, stop);
+        }
+        tools::ok(tool, json!({"signals":admitted,"seconds":seconds}))
     }
 
     /// Turn one live read into the tool result. A read that ends without a usable value ends the

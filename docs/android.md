@@ -519,9 +519,9 @@ and safety validator of `src/semantic_tools.rs` plus the executor in `src/mobile
 model client, account, network, UI or MCP server in it, and it needs none to work. Everything goes through
 `NativeCore.execute` and so through the one session owner:
 
-- `assistant.tools` lists the five tools (version 1): `vehicle_info`, `signal_list`, `signal_read`, `dtc_scan`,
-  `recording_inspect`. Arguments are closed: `signal_read` takes exactly `signal`, an opaque id from `signal_list`;
-  everything else takes none. A semantic snapshot tool is not part of version 1 (#332).
+- `assistant.tools` lists the six tools (version 1): `vehicle_info`, `signal_list`, `signal_read`, `signal_record`,
+  `dtc_scan`, `recording_inspect`. Arguments are closed: `signal_read` takes exactly `signal`, an opaque id from
+  `signal_list`; `signal_record` takes `signals` (1 to 8 different ids) and `seconds` (10 to 600); everything else takes none. A semantic snapshot tool is not part of version 1 (#332).
 - `assistant.tool` runs one call, `{"tool":…,"arguments":{…}}`. The answer is always `ok:true` with an `outcome`:
   `ok`, `refused` (with `reason` `unknown_tool`, `malformed_arguments`, `unexpected_argument`, `unknown_signal`,
   `ambiguous_signal`, `expired_signal`, `unsupported`, `unsafe`, `session_change`, `no_diagnosis`), `unavailable`,
@@ -532,8 +532,13 @@ model client, account, network, UI or MCP server in it, and it needs none to wor
   measurement, a UDS session change or a reconnect expires them. Only standard PIDs the vehicle advertises and
   Knowledge signals of identified ECUs are listed, minus signals the last availability job measured as rejected or
   silent. ECU identification (serial, part and software numbers) and the VIN are never listed or returned.
-- `assistant.begin` starts a diagnosis: at most 20 live signal reads and one DTC scan, and no new live work after
-  60 s. `NativeCore.cancel(handle)` cancels without waiting for the session owner; a read or scan already in
+- `signal_record` (REQ-061) only checks the request in the core and sends nothing. The service then adds the signals to
+  its normal live polling for that time without changing the selection, and `SignalRecord` summarises the values per signal
+  (samples, min, max, mean, first, last, trend per minute). Transitional values (REQ-060) are not counted. The app
+  limits the duration to 600 s and keeps 60 s of the diagnosis for the answer; the model gets no request until the
+  recording ends. The summary is written as an `assistant.tool` event into the capture, which the evidence points to.
+- `assistant.begin` starts a diagnosis: at most 100 live signal reads and one DTC scan, and no new live work after
+  30 min. `NativeCore.cancel(handle)` cancels without waiting for the session owner; a read or scan already in
   flight finishes under its normal timeout and nothing further starts (a scan skips its pending-code request).
   Live tools without `assistant.begin` are refused. `assistant.*` actions never queue behind a running job: a busy
   session owner answers a tool call with the typed `busy` outcome, and `assistant.begin` and

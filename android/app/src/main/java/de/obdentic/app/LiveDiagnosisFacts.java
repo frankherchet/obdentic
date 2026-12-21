@@ -11,9 +11,11 @@ final class LiveDiagnosisFacts {
         "cancelled", "budget_exhausted");
     private static final java.util.List<String> REASONS = java.util.Arrays.asList("unknown_signal", "expired_signal", "ambiguous_signal",
         "session_change", "no_longer_available", "unavailable", "unsupported", "rejected", "not_answered",
-        "budget", "cancelled", "timeout");
+        "budget", "cancelled", "timeout", "malformed_arguments");
     private static final java.util.regex.Pattern NATIVE_ID = java.util.regex.Pattern.compile("s[0-9]+\\.[0-9]+");
     private static final java.util.regex.Pattern DTC = java.util.regex.Pattern.compile("[PCBU][0-3][0-9A-F]{3}");
+    /** REQ-061.2: the numbers of a recorded signal; seconds count from the start of the recording. */
+    private static final String[] RECORDED = {"min", "min_at_s", "max", "max_at_s", "mean", "first", "last", "trend_per_min"};
     private final JSONArray facts = new JSONArray(), outcomes = new JSONArray();
     final JSONArray evidence = new JSONArray();
     private JSONArray signals = new JSONArray();
@@ -68,6 +70,22 @@ final class LiveDiagnosisFacts {
             String freshness = provenance == null ? "unknown" : provenance.optString("freshness");
             fact.put("freshness", RecordingDiagnosisFacts.freshness(freshness));
             addFact(fact, result.evidenceRef);
+        } else if ("signal_record".equals(tool)) {
+            JSONArray recorded = local.getJSONArray("signals");
+            for (int i = 0; i < recorded.length(); i++) {
+                JSONObject row = recorded.getJSONObject(i);
+                if (!RecordingDiagnosisFacts.SEMANTICS.contains(row.optString("semantic"))) continue;
+                JSONObject fact = new JSONObject().put("kind", "signal_record").put("semantic", row.optString("semantic"))
+                    .put("seconds", local.getInt("seconds"));
+                for (String count : new String[]{"samples", "failed_reads", "transitional"}) fact.put(count, row.getInt(count));
+                if (row.getInt("samples") > 0 && RecordingDiagnosisFacts.UNITS.contains(row.optString("unit"))) {
+                    fact.put("unit", row.optString("unit"));
+                    for (String number : RECORDED) if (row.has(number)) fact.put(number, row.getDouble(number));
+                }
+                long sampledAt = row.optLong("last_elapsed_ms", -1);
+                String freshness = sampledAt < 0 ? "unknown" : android.os.SystemClock.elapsedRealtime() - sampledAt >= 10_000 ? "stale" : "fresh";
+                addFact(fact.put("freshness", freshness), result.evidenceRef, sampledAt);
+            }
         } else if ("dtc_scan".equals(tool)) {
             for (String category : new String[]{"stored", "pending"}) {
                 JSONObject section = local.optJSONObject(category);
@@ -113,10 +131,13 @@ final class LiveDiagnosisFacts {
         else outcomes.put(new JSONObject().put("tool", "dtc_scan").put("category", category).put("outcome", status));
     }
     private void addFact(JSONObject fact, JSONObject reference) throws JSONException {
+        addFact(fact, reference, android.os.SystemClock.elapsedRealtime());
+    }
+    private void addFact(JSONObject fact, JSONObject reference, long sampledAt) throws JSONException {
         if (reference == null) return;
         int number = facts.length() + 1;
         fact.put("number", number); facts.put(fact);
-        observedAt.add(android.os.SystemClock.elapsedRealtime());
+        observedAt.add(sampledAt);
         evidence.put(new JSONObject(fact.toString()).put("capture", reference));
     }
     int factCount() { return facts.length(); }
