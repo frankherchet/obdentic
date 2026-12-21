@@ -5,5 +5,5 @@
 - [Cost-efficient model delegation](worker-model-preference.md) — preference — Haiku/Sonnet (Codex: GPT-6 Luna xhigh) for fitting tasks; Opus integrates and reviews
 - [Bundle vehicle acceptance](bundle-vehicle-acceptance.md) — preference — minimize separate trips to the vehicle
 - [Local extracted profile archive](local-profile-archive.md) — reference — complete Car Scanner source archive stays local
-- [Finish bundled hardware acceptance](hardware-acceptance.md) — todo — test plan for next drive on #178; F187 confirmed; report on #283/#290/#292/#293
+- [Finish bundled hardware acceptance](hardware-acceptance.md) — todo — v0.6.6 drives confirmed; still open on #178: #427 values, cold availability check, warm idle rail
 - [Android acceptance on obdentic-acc](android-acceptance-run.md) — gotcha — ≥8 GB free disk, lint before the 5-min runner, HOME/default-selection/back-key pitfalls
