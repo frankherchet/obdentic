@@ -82,8 +82,9 @@ final class LiveDiagnosisFacts {
                     fact.put("unit", row.optString("unit"));
                     for (String number : RECORDED) if (row.has(number)) fact.put(number, row.getDouble(number));
                 }
-                boolean recent = row.has("last_at_s") && local.getInt("seconds") - row.getInt("last_at_s") < 10;
-                addFact(fact.put("freshness", row.getInt("samples") == 0 ? "unknown" : recent ? "fresh" : "stale"), result.evidenceRef);
+                long sampledAt = row.optLong("last_elapsed_ms", -1);
+                String freshness = sampledAt < 0 ? "unknown" : android.os.SystemClock.elapsedRealtime() - sampledAt >= 10_000 ? "stale" : "fresh";
+                addFact(fact.put("freshness", freshness), result.evidenceRef, sampledAt);
             }
         } else if ("dtc_scan".equals(tool)) {
             for (String category : new String[]{"stored", "pending"}) {
@@ -130,10 +131,13 @@ final class LiveDiagnosisFacts {
         else outcomes.put(new JSONObject().put("tool", "dtc_scan").put("category", category).put("outcome", status));
     }
     private void addFact(JSONObject fact, JSONObject reference) throws JSONException {
+        addFact(fact, reference, android.os.SystemClock.elapsedRealtime());
+    }
+    private void addFact(JSONObject fact, JSONObject reference, long sampledAt) throws JSONException {
         if (reference == null) return;
         int number = facts.length() + 1;
         fact.put("number", number); facts.put(fact);
-        observedAt.add(android.os.SystemClock.elapsedRealtime());
+        observedAt.add(sampledAt);
         evidence.put(new JSONObject(fact.toString()).put("capture", reference));
     }
     int factCount() { return facts.length(); }

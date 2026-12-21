@@ -74,6 +74,7 @@ final class LiveDiagnosisAcceptance {
             normal(context, service, link, audit);
             rejectsAmbiguousArguments(context, service, link);
             records(context, service, link);
+            delayedSummaryIsStale();
             recordsAfterBusyRead(context, service, link);
             limits(context, service, link);
             busy(context, service, link);
@@ -286,15 +287,26 @@ final class LiveDiagnosisAcceptance {
         await(() -> service.snapshot().getJSONArray("selected").length() == 1, "only speed selected");
         SystemClock.sleep(500);
         JSONObject[] after = new JSONObject[1]; int[] before = new int[1];
+        long[] released = new long[1], resumed = new long[1];
         Model model = new Model((request, attempt, events) -> {
             if (attempt == 1) { complete(events, call("signal_list", "{}")); return; }
             if (attempt == 2) {
                 before[0] = count(link, "0110");
+                SharedFixtureLink.Hold poll = new SharedFixtureLink.Hold("010D");
+                link.hold = poll;
+                require(poll.entered.await(4, TimeUnit.SECONDS), "a normal poll is already running");
+                new Thread(() -> {
+                    SystemClock.sleep(1_500);
+                    released[0] = SystemClock.elapsedRealtime();
+                    poll.release.countDown();
+                    SystemClock.sleep(3_000);
+                    service.runJob("dtc.scan");
+                }).start();
                 complete(events, call("signal_record", "{\"signals\":[\"" + signalId(request, "engine.maf") + "\",\"" + signalId(request, "vehicle.speed") + "\"],\"seconds\":1}"));
-                new Thread(() -> { SystemClock.sleep(3_000); service.runJob("dtc.scan"); }).start();
                 return;
             }
             after[0] = request;
+            resumed[0] = SystemClock.elapsedRealtime();
             complete(events, message(new JSONObject().put("findings", "Verlauf gelesen").put("uncertainty", "Synthetisch")
                 .put("missing_evidence", "Keine").put("evidence", new JSONArray().put(1)).toString()));
         });
@@ -305,11 +317,13 @@ final class LiveDiagnosisAcceptance {
         JSONArray facts = lastOutput(after[0]).getJSONArray("facts");
         JSONObject maf = facts.getJSONObject(0);
         require(facts.length() == 2 && model.requests.size() == 3, "REQ-061.2 one fact per signal in one tool result: " + facts);
+        require(released[0] > 0 && resumed[0] - released[0] >= 10_000, "REQ-061.3 an in-flight poll does not consume any recording time");
         require("signal_record".equals(maf.optString("kind")) && "engine.maf".equals(maf.optString("semantic")) && maf.optInt("seconds") == 10,
             "REQ-061.3 a too short duration becomes 10 s: " + maf);
         require(maf.getInt("samples") >= 5 && maf.getDouble("min") == 10 && maf.getDouble("max") == 10 && maf.getDouble("mean") == 10
             && maf.getDouble("trend_per_min") == 0 && facts.getJSONObject(1).getInt("samples") >= 5, "REQ-061.2 summary of the polled values: " + facts);
-        require(!after[0].toString().contains("\"key\"") && !after[0].toString().contains("recording_ref"), "REQ-061.5 keys and references stay local");
+        require(!after[0].toString().contains("\"key\"") && !after[0].toString().contains("recording_ref")
+            && !after[0].toString().contains("last_elapsed_ms"), "REQ-061.5 keys, clock times and references stay local");
         require(count(link, "03") > scans, "REQ-061.8 another job ran during the recording");
         require(count(link, "0110") - before[0] >= maf.getInt("samples"), "REQ-061.1 the values come from adapter reads");
         require(view.steps.stream().anyMatch(s -> s.title.startsWith("Signale aufzeichnen · 2 Signale · 0:0") && s.title.contains(" von 0:10 min") && RecordingDiagnosis.Step.RUNNING.equals(s.state))
@@ -322,6 +336,20 @@ final class LiveDiagnosisAcceptance {
             require("signal_record".equals(summary.optString("tool")) && summary.getJSONArray("signals").getJSONObject(0).getInt("samples") == maf.getInt("samples"), "REQ-061.5 the reference resolves to the summary");
         }
         noMoreMaf(service, link);
+    }
+
+    // REQ-061.8 / REQ-050.15: when another job delays the result, freshness still reflects the last sample.
+    private static void delayedSummaryIsStale() throws Exception {
+        LiveDiagnosisFacts facts = new LiveDiagnosisFacts();
+        JSONObject sampled = new JSONObject().put("semantic", "engine.maf").put("unit", "g/s")
+            .put("samples", 1).put("failed_reads", 0).put("transitional", 0).put("last", 10)
+            .put("last_elapsed_ms", SystemClock.elapsedRealtime() - 11_000);
+        JSONObject summary = new JSONObject().put("outcome", "ok").put("seconds", 10)
+            .put("signals", new JSONArray().put(sampled));
+        facts.add("signal_record", new AgentAuditSession.ToolResult(summary, null, new JSONObject().put("offset", 1)));
+        JSONObject wire = facts.wire().getJSONArray("facts").getJSONObject(0);
+        require("stale".equals(wire.getString("freshness")) && !wire.has("last_elapsed_ms"),
+            "an older sample does not become fresh at delivery and its local clock stays private");
     }
 
     // REQ-061.8/#416: a read that met another job in the middle of its exchange must not leave later recordings "busy".
@@ -371,7 +399,10 @@ final class LiveDiagnosisAcceptance {
             if (attempt == 1) { complete(events, call("signal_list", "{}")); return; }
             if (attempt == 2) {
                 String maf = signalId(request, "engine.maf");
-                complete(events, call("signal_record", "{\"seconds\":30,\"signals\":[\"signal999\"]}"), call("signal_record", "{\"signals\":[\"" + maf + "\",\"" + maf + "\"],\"seconds\":30}"));
+                String oversized = new JSONObject().put("signals", new JSONArray(Collections.nCopies(101, "signal999998"))).put("seconds", 30).toString();
+                complete(events, call("signal_record", "{\"seconds\":30,\"signals\":[\"signal999\"]}"),
+                    call("signal_record", "{\"signals\":[\"" + maf + "\",\"" + maf + "\"],\"seconds\":30}"),
+                    call("signal_record", oversized));
                 return;
             }
             refused[0] = request;
@@ -380,8 +411,11 @@ final class LiveDiagnosisAcceptance {
         Result answers = new Result();
         start(context, service, wrong, answers, false, 120_000, DEFAULT_BYTES);
         answers.expect("incomplete");
-        String outcomes = projection(refused[0]).getJSONArray("outcomes").toString();
-        require(outcomes.contains("unknown_signal") && outcomes.contains("malformed_arguments") && count(link, "0110") == before, "REQ-061.6 typed refusals without traffic: " + outcomes);
+        JSONArray outcomes = projection(refused[0]).getJSONArray("outcomes");
+        require(outcomes.length() == 3 && "unknown_signal".equals(outcomes.getJSONObject(0).optString("reason"))
+            && "malformed_arguments".equals(outcomes.getJSONObject(1).optString("reason"))
+            && "malformed_arguments".equals(outcomes.getJSONObject(2).optString("reason"))
+            && !refused[0].toString().contains("signal999998") && count(link, "0110") == before, "REQ-061.6 typed refusals without traffic or echoed arguments: " + outcomes);
 
         JSONObject[] late = new JSONObject[1];
         Model noTime = new Model((request, attempt, events) -> {

@@ -32,7 +32,7 @@ final class SignalRecord {
         }
     }
 
-    private final long startedAt, endsAt;
+    final long startedAt, endsAt;
     private final LinkedHashMap<String, Series> series = new LinkedHashMap<>();
 
     SignalRecord(long startedAt, long endsAt) { this.startedAt = startedAt; this.endsAt = endsAt; }

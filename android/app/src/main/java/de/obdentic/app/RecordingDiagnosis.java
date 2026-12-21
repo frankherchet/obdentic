@@ -28,7 +28,7 @@ public final class RecordingDiagnosis {
     private static final java.util.regex.Pattern LIVE_READ_ARGS = java.util.regex.Pattern.compile(
         "[ \\t\\r\\n]*\\{[ \\t\\r\\n]*\"signal\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\"(signal[1-9][0-9]{0,5})\"[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
     /** REQ-061: syntactically closed; the number of signals and the duration are judged after this, with a typed answer. */
-    private static final String RECORD_IDS = "\"signals\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\\[[ \\t\\r\\n]*(?:\"signal[1-9][0-9]{0,5}\"(?:[ \\t\\r\\n]*,[ \\t\\r\\n]*\"signal[1-9][0-9]{0,5}\"){0,99})?[ \\t\\r\\n]*\\]",
+    private static final String RECORD_IDS = "\"signals\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\\[[ \\t\\r\\n]*(?:\"signal[1-9][0-9]{0,5}\"(?:[ \\t\\r\\n]*,[ \\t\\r\\n]*\"signal[1-9][0-9]{0,5}\")*+)?[ \\t\\r\\n]*\\]",
         RECORD_SECONDS = "\"seconds\"[ \\t\\r\\n]*:[ \\t\\r\\n]*(?:0|[1-9][0-9]{0,5})", COMMA = "[ \\t\\r\\n]*,[ \\t\\r\\n]*";
     private static final java.util.regex.Pattern LIVE_RECORD_ARGS = java.util.regex.Pattern.compile(
         "[ \\t\\r\\n]*\\{[ \\t\\r\\n]*(?:" + RECORD_IDS + COMMA + RECORD_SECONDS + "|" + RECORD_SECONDS + COMMA + RECORD_IDS + ")[ \\t\\r\\n]*\\}[ \\t\\r\\n]*");
@@ -65,11 +65,15 @@ public final class RecordingDiagnosis {
         void finished(String status, String finding, JSONArray evidence);
     }
 
+    public interface RecordProgress {
+        void update(long elapsedSeconds, long durationSeconds);
+    }
+
     public interface LiveSource {
         String gate();
         JSONObject begin(long deadlineMs) throws Exception;
         /** @param progress seconds a signal recording has run so far, called on the calling thread (REQ-061.4) */
-        AgentAuditSession.ToolResult tool(String name, String args, java.util.function.LongConsumer progress) throws Exception;
+        AgentAuditSession.ToolResult tool(String name, String args, RecordProgress progress) throws Exception;
         void stop();
         void close();
     }
@@ -405,13 +409,12 @@ public final class RecordingDiagnosis {
                                             return result[0];
                                         }
                                         nativeArgs = asked.toString();
-                                        long total = asked.getLong("seconds");
                                         String running = toolTitle(name, args) + " · " + asked.getJSONArray("signals").length() + " Signale · ";
-                                        result[0] = live.tool(name, nativeArgs, seconds -> emit(toolStep, Step.RUNNING,
+                                        result[0] = live.tool(name, nativeArgs, (seconds, total) -> emit(toolStep, Step.RUNNING,
                                             running + clock(seconds) + " von " + clock(total), "Argumente: " + args, true));
                                         return result[0];
                                     }
-                                    result[0] = live.tool(name, nativeArgs, seconds -> { });
+                                    result[0] = live.tool(name, nativeArgs, (seconds, total) -> { });
                                     return result[0];
                                 } catch (AgentAuditSession.ModelFailure e) {
                                     toolFailure.set(e.outcome);
@@ -450,12 +453,15 @@ public final class RecordingDiagnosis {
                         }
                         liveFacts.add(name, result[0]);
                     }
-                    String callId = item.optString("call_id");
-                    if (!CALL_ID.matcher(callId).matches()) callId = "call" + proposals;
-                    history.put(new JSONObject().put("type", "function_call").put("call_id", callId).put("namespace", namespace)
-                        .put("name", name).put("arguments", args));
-                    history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
-                        .put("output", (live == null ? facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
+                    // A refused recording is visible as a typed outcome in sharing, not as echoed arguments.
+                    if (!("signal_record".equals(name) && "refused".equals(produced.optString("outcome")))) {
+                        String callId = item.optString("call_id");
+                        if (!CALL_ID.matcher(callId).matches()) callId = "call" + proposals;
+                        history.put(new JSONObject().put("type", "function_call").put("call_id", callId).put("namespace", namespace)
+                            .put("name", name).put("arguments", args));
+                        history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
+                            .put("output", (live == null ? facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
+                    }
                     called = true;
                     calls++;
                     if (live != null && "busy".equals(result[0].local.optString("outcome"))) busyCalls++;
@@ -522,14 +528,13 @@ public final class RecordingDiagnosis {
     private JSONObject recordRequest(String args) throws JSONException {
         JSONObject asked = new JSONObject(args), refused = new JSONObject().put("tool", "signal_record").put("outcome", "refused");
         JSONArray ids = new JSONArray(), aliases = asked.getJSONArray("signals");
+        if (aliases.length() < 1 || aliases.length() > 8) return refused.put("reason", "malformed_arguments");
         for (int i = 0; i < aliases.length(); i++) {
             String id = liveFacts.ids.get(aliases.getString(i));
             if (id == null) return refused.put("reason", "unknown_signal");
             ids.put(id);
         }
-        long left = (deadline - SystemClock.elapsedRealtime() - ANSWER_RESERVE_MS) / 1000;
-        if (left < RECORD_MIN_S) return refused.put("outcome", "budget_exhausted").put("reason", "budget");
-        long seconds = Math.min(left, Math.max(RECORD_MIN_S, Math.min(RECORD_MAX_S, asked.getLong("seconds"))));
+        long seconds = Math.max(RECORD_MIN_S, Math.min(RECORD_MAX_S, asked.getLong("seconds")));
         return new JSONObject().put("signals", ids).put("seconds", seconds);
     }
 

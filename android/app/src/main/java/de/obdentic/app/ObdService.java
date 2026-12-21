@@ -564,7 +564,7 @@ public final class ObdService extends Service {
             });
         }
 
-        public AgentAuditSession.ToolResult tool(String name,String args,java.util.function.LongConsumer progress) throws Exception {
+        public AgentAuditSession.ToolResult tool(String name,String args,RecordingDiagnosis.RecordProgress progress) throws Exception {
             if("signal_record".equals(name)) return recordSignals(args,progress);
             // #416: "busy" refuses one call only; a later call runs once the other job is done
             synchronized(diagnosisLock) { if("busy".equals(blockedExchange)) blockedExchange=null; }
@@ -609,33 +609,46 @@ public final class ObdService extends Service {
         }
 
         /** REQ-061: the core admits the signals, the normal polling reads them, and the calling thread waits for the end. */
-        private AgentAuditSession.ToolResult recordSignals(String args,java.util.function.LongConsumer progress) throws Exception {
+        private AgentAuditSession.ToolResult recordSignals(String args,RecordingDiagnosis.RecordProgress progress) throws Exception {
             JSONObject request=new JSONObject(); put(request,"tool","signal_record"); put(request,"arguments",new JSONObject(args));
             synchronized(diagnosisLock) { if("busy".equals(blockedExchange)) blockedExchange=null; } // #416, as in tool()
-            JSONObject[] admitted=new JSONObject[1]; long started=SystemClock.elapsedRealtime(), end=started+request.getJSONObject("arguments").getLong("seconds")*1000;
-            SignalRecord job=new SignalRecord(started,end);
+            SignalRecord[] active=new SignalRecord[1];
             try {
-                onWorker(() -> {
+                JSONObject admitted=onWorker(() -> {
                     JSONObject envelope=execute("assistant.tool",request.toString());
                     if(!envelope.optBoolean("ok")) throw new AgentAuditSession.ModelFailure("session_changed");
-                    admitted[0]=envelope.getJSONObject("data");
-                    if(!"ok".equals(admitted[0].optString("outcome"))) return null;
+                    JSONObject data=envelope.getJSONObject("data");
+                    if(!"ok".equals(data.optString("outcome"))) return data;
                     prepareDiagnosisCapture();
-                    JSONArray signals=admitted[0].getJSONArray("signals");
+                    check();
+                    long started=SystemClock.elapsedRealtime();
+                    long seconds=Math.min(data.getLong("seconds"),(deadline-started-RecordingDiagnosis.ANSWER_RESERVE_MS)/1000);
+                    if(seconds<RecordingDiagnosis.RECORD_MIN_S) {
+                        return new JSONObject().put("tool","signal_record").put("outcome","budget_exhausted").put("reason","budget");
+                    }
+                    SignalRecord job=new SignalRecord(started,started+seconds*1000);
+                    JSONArray signals=data.getJSONArray("signals");
                     for(int i=0;i<signals.length();i++) { JSONObject signal=signals.getJSONObject(i); job.signal(signal.getString("key"),signal.optString("semantic"),signal.optString("unit")); }
                     synchronized(recordLock) { diagnosisCapturing=true; diagnosisCaptureFailed=false; } // the whole TX/RX of the recording, REQ-061.5
-                    signalRecord=job;
-                    return null;
+                    active[0]=signalRecord=job;
+                    return data;
                 });
-                if(signalRecord!=job) return new AgentAuditSession.ToolResult(admitted[0],null,null); // refused before any traffic
-                for(long now;(now=SystemClock.elapsedRealtime())<end;) { progress.accept((now-started)/1000); recordingAlive(); Thread.sleep(Math.min(250,end-now)); }
+                SignalRecord job=active[0];
+                if(job==null) return new AgentAuditSession.ToolResult(admitted,null,null); // refused before any traffic
+                long started=job.startedAt, end=job.endsAt, duration=(end-started)/1000, reported=-1;
+                for(long now;(now=SystemClock.elapsedRealtime())<end;) {
+                    recordingAlive();
+                    long elapsed=(now-started)/1000;
+                    if(elapsed!=reported) { progress.update(elapsed,duration); reported=elapsed; }
+                    Thread.sleep(Math.min(250,end-now));
+                }
                 for(;;) { // another job may still hold the adapter (REQ-061.8)
                     recordingAlive();
-                    if(gate()==null) try { return onWorker(() -> recordSummary(request,job,(int)((end-started)/1000))); }
+                    if(gate()==null) try { return onWorker(() -> recordSummary(request,job,(int)duration)); }
                     catch(AgentAuditSession.ModelFailure e) { if(!"busy".equals(e.outcome)) throw e; }
                     Thread.sleep(100);
                 }
-            } finally { if(!worker.isShutdown()) worker.execute(() -> endSignalRecord(job)); }
+            } finally { if(active[0]!=null && !worker.isShutdown()) worker.execute(() -> endSignalRecord(active[0])); }
         }
         /** Everything but another job ends the recording at once (REQ-061.7). */
         private void recordingAlive() {
@@ -650,7 +663,8 @@ public final class ObdService extends Service {
                 JSONObject row=new JSONObject(); put(row,"semantic",one.semantic); put(row,"unit",one.unit); put(row,"samples",one.samples); put(row,"failed_reads",one.failed); put(row,"transitional",one.transitional);
                 if(one.samples>0) {
                     put(row,"min",rounded(one.min)); put(row,"min_at_s",Math.round(one.minAt)); put(row,"max",rounded(one.max)); put(row,"max_at_s",Math.round(one.maxAt));
-                    put(row,"mean",rounded(one.mean())); put(row,"first",rounded(one.first)); put(row,"last",rounded(one.last)); put(row,"last_at_s",Math.round(one.lastAt));
+                    put(row,"mean",rounded(one.mean())); put(row,"first",rounded(one.first)); put(row,"last",rounded(one.last));
+                    put(row,"last_elapsed_ms",job.startedAt+Math.round(one.lastAt*1000)); // local only; freshness is relative to the actual sample
                     if(Double.isFinite(one.trendPerMinute())) put(row,"trend_per_min",rounded(one.trendPerMinute()));
                 }
                 signals.put(row);
