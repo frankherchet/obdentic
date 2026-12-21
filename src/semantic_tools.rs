@@ -1,12 +1,13 @@
 //! Versioned, closed semantic tool contract and its safety vocabulary (REQ-041).
 //!
-//! A tool consumer (the Android assistant today, a local MCP server later) names one of five read-only
+//! A tool consumer (the Android assistant today, a local MCP server later) names one of six read-only
 //! tools with typed arguments. [`parse_request`] is the only place that turns such a request into a
 //! [`Call`]; anything else is a typed [`Refusal`] before any adapter traffic. The module has no
 //! transport, no session and no model: executing a [`Call`] belongs to the session owner
 //! (`mobile::assistant`), and the budget of one diagnosis lives here so every consumer shares it.
 
 use std::{
+    collections::BTreeSet,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -24,6 +25,10 @@ pub const MAX_SIGNAL_READS: u32 = 100;
 pub const MAX_DTC_SCANS: u32 = 1;
 /// REQ-041.6: no new live work starts this long after the diagnosis began (#416: 30 minutes).
 pub const DIAGNOSIS_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// REQ-061.1/.3: signals and duration of one signal recording. The platform limits the duration a model asks for;
+/// anything outside is refused here.
+pub const MAX_RECORDED_SIGNALS: usize = 8;
+pub const RECORD_SECONDS: std::ops::RangeInclusive<u64> = 10..=600;
 /// Age from which a known value is reported as stale, the same 10 s the Live tab uses.
 pub const STALE_AFTER: Duration = Duration::from_secs(10);
 
@@ -35,15 +40,17 @@ pub enum Tool {
     VehicleInfo,
     SignalList,
     SignalRead,
+    SignalRecord,
     DtcScan,
     RecordingInspect,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 6] = [
         Tool::VehicleInfo,
         Tool::SignalList,
         Tool::SignalRead,
+        Tool::SignalRecord,
         Tool::DtcScan,
         Tool::RecordingInspect,
     ];
@@ -53,6 +60,7 @@ impl Tool {
             Tool::VehicleInfo => "vehicle_info",
             Tool::SignalList => "signal_list",
             Tool::SignalRead => "signal_read",
+            Tool::SignalRecord => "signal_record",
             Tool::DtcScan => "dtc_scan",
             Tool::RecordingInspect => "recording_inspect",
         }
@@ -69,6 +77,9 @@ impl Tool {
             Tool::SignalRead => {
                 "One live read of a signal by an id from signal_list. Counts against the read budget of the diagnosis."
             }
+            Tool::SignalRecord => {
+                "Record up to 8 signals by ids from signal_list for a number of seconds through the normal live polling."
+            }
             Tool::DtcScan => {
                 "One scan of stored and pending trouble codes. At most one per diagnosis."
             }
@@ -80,7 +91,7 @@ impl Tool {
 
     /// Live tools send vehicle traffic and draw on the budget of a diagnosis.
     pub fn is_live(self) -> bool {
-        matches!(self, Tool::SignalRead | Tool::DtcScan)
+        matches!(self, Tool::SignalRead | Tool::SignalRecord | Tool::DtcScan)
     }
 
     fn of(name: &str) -> Option<Tool> {
@@ -98,6 +109,12 @@ pub fn definitions() -> Value {
                     json!({"signal":{"type":"string","description":"id issued by signal_list in this session"}}),
                     json!(["signal"]),
                 ),
+                Tool::SignalRecord => (
+                    json!({"signals":{"type":"array","items":{"type":"string"},
+                            "description":"1 to 8 different ids issued by signal_list in this session"},
+                        "seconds":{"type":"integer","description":"duration, 10 to 600"}}),
+                    json!(["signals", "seconds"]),
+                ),
                 _ => (json!({}), json!([])),
             };
             json!({"name":tool.name(),"description":tool.description(),"live":tool.is_live(),
@@ -114,6 +131,7 @@ pub enum Call {
     VehicleInfo,
     SignalList,
     SignalRead { signal: String },
+    SignalRecord { signals: Vec<String>, seconds: u64 },
     DtcScan,
     RecordingInspect,
 }
@@ -124,6 +142,7 @@ impl Call {
             Call::VehicleInfo => Tool::VehicleInfo,
             Call::SignalList => Tool::SignalList,
             Call::SignalRead { .. } => Tool::SignalRead,
+            Call::SignalRecord { .. } => Tool::SignalRecord,
             Call::DtcScan => Tool::DtcScan,
             Call::RecordingInspect => Tool::RecordingInspect,
         }
@@ -257,10 +276,10 @@ pub fn parse_request(request: &Value) -> Result<Call, Refusal> {
             ))
         }
     };
-    let allowed: &[&str] = if tool == Tool::SignalRead {
-        &["signal"]
-    } else {
-        &[]
+    let allowed: &[&str] = match tool {
+        Tool::SignalRead => &["signal"],
+        Tool::SignalRecord => &["signals", "seconds"],
+        _ => &[],
     };
     if let Some(key) = arguments
         .keys()
@@ -273,22 +292,49 @@ pub fn parse_request(request: &Value) -> Result<Call, Refusal> {
         Tool::SignalList => Call::SignalList,
         Tool::DtcScan => Call::DtcScan,
         Tool::RecordingInspect => Call::RecordingInspect,
-        Tool::SignalRead => {
-            let signal = arguments
-                .get("signal")
-                .and_then(Value::as_str)
-                .filter(|signal| !signal.is_empty() && signal.len() <= MAX_SIGNAL_ID_LENGTH)
+        Tool::SignalRecord => {
+            let signals: Option<Vec<String>> = arguments
+                .get("signals")
+                .and_then(Value::as_array)
+                .filter(|signals| (1..=MAX_RECORDED_SIGNALS).contains(&signals.len()))
+                .and_then(|signals| signals.iter().map(signal_id).collect());
+            let signals = signals
+                .filter(|ids| ids.iter().collect::<BTreeSet<_>>().len() == ids.len())
                 .ok_or_else(|| {
                     Refusal::new(
                         Reason::MalformedArguments,
-                        "signal must be a non-empty id string",
+                        format!("signals must be 1 to {MAX_RECORDED_SIGNALS} different id strings"),
                     )
                 })?;
-            Call::SignalRead {
-                signal: signal.to_owned(),
-            }
+            let seconds = arguments
+                .get("seconds")
+                .and_then(Value::as_u64)
+                .filter(|seconds| RECORD_SECONDS.contains(seconds))
+                .ok_or_else(|| {
+                    Refusal::new(
+                        Reason::MalformedArguments,
+                        "seconds must be an integer from 10 to 600",
+                    )
+                })?;
+            Call::SignalRecord { signals, seconds }
+        }
+        Tool::SignalRead => {
+            let signal = arguments.get("signal").and_then(signal_id).ok_or_else(|| {
+                Refusal::new(
+                    Reason::MalformedArguments,
+                    "signal must be a non-empty id string",
+                )
+            })?;
+            Call::SignalRead { signal }
         }
     })
+}
+
+fn signal_id(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= MAX_SIGNAL_ID_LENGTH)
+        .map(str::to_owned)
 }
 
 fn unexpected(key: &str) -> Refusal {
@@ -603,7 +649,7 @@ mod tests {
 
     #[test]
     // REQ-041.1
-    fn req_041_1_exactly_five_tools_with_closed_schemas() {
+    fn req_041_1_exactly_six_tools_with_closed_schemas() {
         let definitions = definitions();
         let names: Vec<_> = definitions["tools"]
             .as_array()
@@ -617,6 +663,7 @@ mod tests {
                 "vehicle_info",
                 "signal_list",
                 "signal_read",
+                "signal_record",
                 "dtc_scan",
                 "recording_inspect"
             ]

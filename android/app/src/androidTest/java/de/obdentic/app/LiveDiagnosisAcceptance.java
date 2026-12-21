@@ -73,11 +73,14 @@ final class LiveDiagnosisAcceptance {
             agentWindow(inst, context, service);
             normal(context, service, link, audit);
             rejectsAmbiguousArguments(context, service, link);
+            records(context, service, link);
+            recordsAfterBusyRead(context, service, link);
             limits(context, service, link);
             busy(context, service, link);
             busyDuringDiagnosis(context, service, link);
             stopDuringRead(context, service, link, audit, false);
             stopDuringRead(context, service, link, audit, true);
+            recordingRefusedOrStopped(context, service, link); // after the checks that look up the only 'cancelled' audit
             providerFailures(context, service, link, audit);
             reconnect(inst, service, context, link);
         } finally {
@@ -277,6 +280,142 @@ final class LiveDiagnosisAcceptance {
         require(count(link, "03") == scans, "non-JSON whitespace does not admit a DTC scan");
     }
 
+    // REQ-061.1/.2/.4/.5/.8: unselected signals are read by the normal polling for the chosen time, another job in between does no harm.
+    private static void records(Context context, ObdService service, SharedFixtureLink link) throws Exception {
+        service.setSignals(new JSONArray().put("vehicle.speed"));
+        await(() -> service.snapshot().getJSONArray("selected").length() == 1, "only speed selected");
+        SystemClock.sleep(500);
+        JSONObject[] after = new JSONObject[1]; int[] before = new int[1];
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) { complete(events, call("signal_list", "{}")); return; }
+            if (attempt == 2) {
+                before[0] = count(link, "0110");
+                complete(events, call("signal_record", "{\"signals\":[\"" + signalId(request, "engine.maf") + "\",\"" + signalId(request, "vehicle.speed") + "\"],\"seconds\":1}"));
+                new Thread(() -> { SystemClock.sleep(3_000); service.runJob("dtc.scan"); }).start();
+                return;
+            }
+            after[0] = request;
+            complete(events, message(new JSONObject().put("findings", "Verlauf gelesen").put("uncertainty", "Synthetisch")
+                .put("missing_evidence", "Keine").put("evidence", new JSONArray().put(1)).toString()));
+        });
+        Result view = new Result();
+        int scans = count(link, "03");
+        start(context, service, model, view, false, 120_000, DEFAULT_BYTES);
+        view.expect("completed");
+        JSONArray facts = lastOutput(after[0]).getJSONArray("facts");
+        JSONObject maf = facts.getJSONObject(0);
+        require(facts.length() == 2 && model.requests.size() == 3, "REQ-061.2 one fact per signal in one tool result: " + facts);
+        require("signal_record".equals(maf.optString("kind")) && "engine.maf".equals(maf.optString("semantic")) && maf.optInt("seconds") == 10,
+            "REQ-061.3 a too short duration becomes 10 s: " + maf);
+        require(maf.getInt("samples") >= 5 && maf.getDouble("min") == 10 && maf.getDouble("max") == 10 && maf.getDouble("mean") == 10
+            && maf.getDouble("trend_per_min") == 0 && facts.getJSONObject(1).getInt("samples") >= 5, "REQ-061.2 summary of the polled values: " + facts);
+        require(!after[0].toString().contains("\"key\"") && !after[0].toString().contains("recording_ref"), "REQ-061.5 keys and references stay local");
+        require(count(link, "03") > scans, "REQ-061.8 another job ran during the recording");
+        require(count(link, "0110") - before[0] >= maf.getInt("samples"), "REQ-061.1 the values come from adapter reads");
+        require(view.steps.stream().anyMatch(s -> s.title.startsWith("Signale aufzeichnen · 2 Signale · 0:0") && s.title.contains(" von 0:10 min") && RecordingDiagnosis.Step.RUNNING.equals(s.state))
+            && lastDone(view, "Signale aufzeichnen").title.contains("2 Signale · 0:10 min"), "REQ-061.4 progress and result line");
+        JSONObject evidence = view.evidence.getJSONObject(0).getJSONObject("capture");
+        try (RandomAccessFile capture = new RandomAccessFile(new File(context.getFilesDir(), "recordings/" + evidence.getString("recording_ref")), "r")) {
+            capture.seek(evidence.getLong("offset"));
+            JSONObject row = new JSONObject(new String(capture.readLine().getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8));
+            JSONObject summary = row.getJSONObject("result").getJSONObject("data");
+            require("signal_record".equals(summary.optString("tool")) && summary.getJSONArray("signals").getJSONObject(0).getInt("samples") == maf.getInt("samples"), "REQ-061.5 the reference resolves to the summary");
+        }
+        noMoreMaf(service, link);
+    }
+
+    // REQ-061.8/#416: a read that met another job in the middle of its exchange must not leave later recordings "busy".
+    private static void recordsAfterBusyRead(Context context, ObdService service, SharedFixtureLink link) throws Exception {
+        service.setSignals(new JSONArray()); // without polling the held command is certainly the diagnosis' own
+        await(() -> service.snapshot().getJSONArray("selected").length() == 0, "nothing selected");
+        SystemClock.sleep(500);
+        SharedFixtureLink.Hold setup = new SharedFixtureLink.Hold("ATSH 7E0");
+        JSONObject[] afterBusy = new JSONObject[1], afterRecord = new JSONObject[1];
+        java.util.concurrent.atomic.AtomicBoolean held = new java.util.concurrent.atomic.AtomicBoolean();
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) { complete(events, call("signal_list", "{}"), call("dtc_scan", "{}")); return; } // the scan leaves the functional header, so the read sets its own
+            if (attempt == 2) {
+                link.hold = setup;
+                new Thread(() -> {
+                    try { held.set(setup.entered.await(4, TimeUnit.SECONDS)); } catch (InterruptedException ignored) { }
+                    service.runJob("dtc.scan"); // the owner turns busy between the header setup and the diagnostic request
+                    setup.release.countDown();
+                }).start();
+                complete(events, read(signalId(request, "engine.maf")));
+                return;
+            }
+            if (attempt == 3) {
+                afterBusy[0] = request;
+                await(() -> service.liveDiagnosisSource().gate() == null || !service.snapshot().optBoolean("busy"), "job done");
+                complete(events, call("signal_record", "{\"signals\":[\"" + signalId(request, "engine.maf") + "\"],\"seconds\":10}"));
+                return;
+            }
+            afterRecord[0] = request;
+            complete(events, message("kein JSON"));
+        });
+        Result view = new Result();
+        start(context, service, model, view, false, 120_000, DEFAULT_BYTES);
+        view.expect("incomplete");
+        link.hold = null;
+        require(held.get() && lastOutput(afterBusy[0]).getJSONArray("outcomes").toString().contains("\"busy\""), "the read met another job: held=" + held.get() + " " + lastOutput(afterBusy[0]) + " sent " + tail(link));
+        require(lastOutput(afterRecord[0]).getJSONArray("facts").length() == 1, "REQ-061.8 a recording after a busy read works: " + lastOutput(afterRecord[0]));
+        service.setSignals(new JSONArray().put("vehicle.speed"));
+        await(() -> service.snapshot().getJSONArray("selected").length() == 1, "selection restored");
+    }
+
+    // REQ-061.3/.6/.7: typed answers without traffic, and a cancelled recording reads nothing more.
+    private static void recordingRefusedOrStopped(Context context, ObdService service, SharedFixtureLink link) throws Exception {
+        int before = count(link, "0110");
+        JSONObject[] refused = new JSONObject[1];
+        Model wrong = new Model((request, attempt, events) -> {
+            if (attempt == 1) { complete(events, call("signal_list", "{}")); return; }
+            if (attempt == 2) {
+                String maf = signalId(request, "engine.maf");
+                complete(events, call("signal_record", "{\"seconds\":30,\"signals\":[\"signal999\"]}"), call("signal_record", "{\"signals\":[\"" + maf + "\",\"" + maf + "\"],\"seconds\":30}"));
+                return;
+            }
+            refused[0] = request;
+            complete(events, message("kein JSON"));
+        });
+        Result answers = new Result();
+        start(context, service, wrong, answers, false, 120_000, DEFAULT_BYTES);
+        answers.expect("incomplete");
+        String outcomes = projection(refused[0]).getJSONArray("outcomes").toString();
+        require(outcomes.contains("unknown_signal") && outcomes.contains("malformed_arguments") && count(link, "0110") == before, "REQ-061.6 typed refusals without traffic: " + outcomes);
+
+        JSONObject[] late = new JSONObject[1];
+        Model noTime = new Model((request, attempt, events) -> {
+            if (attempt == 1) complete(events, call("signal_list", "{}"));
+            else if (attempt == 2) complete(events, call("signal_record", "{\"signals\":[\"" + signalId(request, "engine.maf") + "\"],\"seconds\":60}"));
+            else { late[0] = request; complete(events, message("kein JSON")); }
+        });
+        Result short60 = new Result();
+        start(context, service, noTime, short60, false, 60_000, DEFAULT_BYTES);
+        short60.expect("incomplete");
+        require(projection(late[0]).getJSONArray("outcomes").toString().contains("budget_exhausted") && count(link, "0110") == before, "REQ-061.3 no recording without time for the answer");
+
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) complete(events, call("signal_list", "{}"));
+            else complete(events, call("signal_record", "{\"signals\":[\"" + signalId(request, "engine.maf") + "\"],\"seconds\":600}"));
+        });
+        Result view = new Result();
+        RecordingDiagnosis run = start(context, service, model, view, false, 1_800_000, DEFAULT_BYTES);
+        await(() -> count(link, "0110") > before + 1, "recording runs");
+        run.cancel();
+        view.expect("cancelled");
+        await(() -> service.liveDiagnosisSource().gate() == null, "source released");
+        require(model.requests.size() == 2, "REQ-061.7 no request after the cancelled recording");
+        noMoreMaf(service, link);
+    }
+
+    private static void noMoreMaf(ObdService service, SharedFixtureLink link) throws Exception {
+        SystemClock.sleep(1_000);
+        int settled = count(link, "0110"), speed = count(link, "010D");
+        SystemClock.sleep(2_000);
+        require(count(link, "0110") == settled && count(link, "010D") > speed, "REQ-061.7 the additional signal is no longer read, the selection is");
+        require(service.snapshot().getJSONArray("selected").length() == 1, "REQ-061.1 the selection is unchanged");
+    }
+
     // REQ-051.2: reject an oversized request and stop at the request cap or the tool-call cap, whichever comes first.
     private static void limits(Context context, ObdService service, SharedFixtureLink link) throws Exception {
         Model small = never();
@@ -443,6 +582,7 @@ final class LiveDiagnosisAcceptance {
         return run;
     }
     private static Model never() { return new Model((r, i, e) -> { throw new AssertionError("unapproved provider request"); }); }
+    private static String tail(SharedFixtureLink link) { synchronized (link.commands) { return link.commands.subList(Math.max(0, link.commands.size() - 12), link.commands.size()).toString(); } }
     private static int count(SharedFixtureLink link, String command) { synchronized (link.commands) { return Collections.frequency(link.commands, command); } }
     private static ArrayList<JSONObject> events(JSONArray rows, String type) throws Exception {
         ArrayList<JSONObject> selected = new ArrayList<>();

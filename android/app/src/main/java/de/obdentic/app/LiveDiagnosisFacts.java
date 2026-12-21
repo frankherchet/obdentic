@@ -11,9 +11,11 @@ final class LiveDiagnosisFacts {
         "cancelled", "budget_exhausted");
     private static final java.util.List<String> REASONS = java.util.Arrays.asList("unknown_signal", "expired_signal", "ambiguous_signal",
         "session_change", "no_longer_available", "unavailable", "unsupported", "rejected", "not_answered",
-        "budget", "cancelled", "timeout");
+        "budget", "cancelled", "timeout", "malformed_arguments");
     private static final java.util.regex.Pattern NATIVE_ID = java.util.regex.Pattern.compile("s[0-9]+\\.[0-9]+");
     private static final java.util.regex.Pattern DTC = java.util.regex.Pattern.compile("[PCBU][0-3][0-9A-F]{3}");
+    /** REQ-061.2: the numbers of a recorded signal; seconds count from the start of the recording. */
+    private static final String[] RECORDED = {"min", "min_at_s", "max", "max_at_s", "mean", "first", "last", "trend_per_min"};
     private final JSONArray facts = new JSONArray(), outcomes = new JSONArray();
     final JSONArray evidence = new JSONArray();
     private JSONArray signals = new JSONArray();
@@ -68,6 +70,21 @@ final class LiveDiagnosisFacts {
             String freshness = provenance == null ? "unknown" : provenance.optString("freshness");
             fact.put("freshness", RecordingDiagnosisFacts.freshness(freshness));
             addFact(fact, result.evidenceRef);
+        } else if ("signal_record".equals(tool)) {
+            JSONArray recorded = local.getJSONArray("signals");
+            for (int i = 0; i < recorded.length(); i++) {
+                JSONObject row = recorded.getJSONObject(i);
+                if (!RecordingDiagnosisFacts.SEMANTICS.contains(row.optString("semantic"))) continue;
+                JSONObject fact = new JSONObject().put("kind", "signal_record").put("semantic", row.optString("semantic"))
+                    .put("seconds", local.getInt("seconds"));
+                for (String count : new String[]{"samples", "failed_reads", "transitional"}) fact.put(count, row.getInt(count));
+                if (row.getInt("samples") > 0 && RecordingDiagnosisFacts.UNITS.contains(row.optString("unit"))) {
+                    fact.put("unit", row.optString("unit"));
+                    for (String number : RECORDED) if (row.has(number)) fact.put(number, row.getDouble(number));
+                }
+                boolean recent = row.has("last_at_s") && local.getInt("seconds") - row.getInt("last_at_s") < 10;
+                addFact(fact.put("freshness", row.getInt("samples") == 0 ? "unknown" : recent ? "fresh" : "stale"), result.evidenceRef);
+            }
         } else if ("dtc_scan".equals(tool)) {
             for (String category : new String[]{"stored", "pending"}) {
                 JSONObject section = local.optJSONObject(category);

@@ -564,7 +564,8 @@ public final class ObdService extends Service {
             });
         }
 
-        public AgentAuditSession.ToolResult tool(String name,String args) throws Exception {
+        public AgentAuditSession.ToolResult tool(String name,String args,java.util.function.LongConsumer progress) throws Exception {
+            if("signal_record".equals(name)) return recordSignals(args,progress);
             // #416: "busy" refuses one call only; a later call runs once the other job is done
             synchronized(diagnosisLock) { if("busy".equals(blockedExchange)) blockedExchange=null; }
             return onWorker(() -> {
@@ -607,6 +608,66 @@ public final class ObdService extends Service {
             });
         }
 
+        /** REQ-061: the core admits the signals, the normal polling reads them, and the calling thread waits for the end. */
+        private AgentAuditSession.ToolResult recordSignals(String args,java.util.function.LongConsumer progress) throws Exception {
+            JSONObject request=new JSONObject(); put(request,"tool","signal_record"); put(request,"arguments",new JSONObject(args));
+            synchronized(diagnosisLock) { if("busy".equals(blockedExchange)) blockedExchange=null; } // #416, as in tool()
+            JSONObject[] admitted=new JSONObject[1]; long started=SystemClock.elapsedRealtime(), end=started+request.getJSONObject("arguments").getLong("seconds")*1000;
+            SignalRecord job=new SignalRecord(started,end);
+            try {
+                onWorker(() -> {
+                    JSONObject envelope=execute("assistant.tool",request.toString());
+                    if(!envelope.optBoolean("ok")) throw new AgentAuditSession.ModelFailure("session_changed");
+                    admitted[0]=envelope.getJSONObject("data");
+                    if(!"ok".equals(admitted[0].optString("outcome"))) return null;
+                    prepareDiagnosisCapture();
+                    JSONArray signals=admitted[0].getJSONArray("signals");
+                    for(int i=0;i<signals.length();i++) { JSONObject signal=signals.getJSONObject(i); job.signal(signal.getString("key"),signal.optString("semantic"),signal.optString("unit")); }
+                    synchronized(recordLock) { diagnosisCapturing=true; diagnosisCaptureFailed=false; } // the whole TX/RX of the recording, REQ-061.5
+                    signalRecord=job;
+                    return null;
+                });
+                if(signalRecord!=job) return new AgentAuditSession.ToolResult(admitted[0],null,null); // refused before any traffic
+                for(long now;(now=SystemClock.elapsedRealtime())<end;) { progress.accept((now-started)/1000); recordingAlive(); Thread.sleep(Math.min(250,end-now)); }
+                for(;;) { // another job may still hold the adapter (REQ-061.8)
+                    recordingAlive();
+                    if(gate()==null) try { return onWorker(() -> recordSummary(request,job,(int)((end-started)/1000))); }
+                    catch(AgentAuditSession.ModelFailure e) { if(!"busy".equals(e.outcome)) throw e; }
+                    Thread.sleep(100);
+                }
+            } finally { if(!worker.isShutdown()) worker.execute(() -> endSignalRecord(job)); }
+        }
+        /** Everything but another job ends the recording at once (REQ-061.7). */
+        private void recordingAlive() {
+            synchronized(recordLock) { if(diagnosisCaptureFailed) throw new AgentAuditSession.ModelFailure("capture_unavailable"); }
+            String reason=gate();
+            if(reason!=null && !"busy".equals(reason)) throw new AgentAuditSession.ModelFailure(reason);
+        }
+        /** Worker thread: the summary is itself a capture event, so its evidence reference resolves to it. */
+        private AgentAuditSession.ToolResult recordSummary(JSONObject request,SignalRecord job,int seconds) {
+            JSONArray signals=new JSONArray();
+            for(SignalRecord.Series one:job.series()) {
+                JSONObject row=new JSONObject(); put(row,"semantic",one.semantic); put(row,"unit",one.unit); put(row,"samples",one.samples); put(row,"failed_reads",one.failed); put(row,"transitional",one.transitional);
+                if(one.samples>0) {
+                    put(row,"min",rounded(one.min)); put(row,"min_at_s",Math.round(one.minAt)); put(row,"max",rounded(one.max)); put(row,"max_at_s",Math.round(one.maxAt));
+                    put(row,"mean",rounded(one.mean())); put(row,"first",rounded(one.first)); put(row,"last",rounded(one.last)); put(row,"last_at_s",Math.round(one.lastAt));
+                    if(Double.isFinite(one.trendPerMinute())) put(row,"trend_per_min",rounded(one.trendPerMinute()));
+                }
+                signals.put(row);
+            }
+            JSONObject data=new JSONObject(); put(data,"tool","signal_record"); put(data,"outcome","ok"); put(data,"seconds",seconds); put(data,"signals",signals);
+            JSONObject result=new JSONObject(); put(result,"ok",true); put(result,"data",data);
+            JSONObject event=new JSONObject(); put(event,"type","action"); put(event,"action","assistant.tool"); put(event,"argument",request.toString()); put(event,"result",result);
+            JSONObject evidence;
+            synchronized(recordLock) {
+                lastEvidence=null; diagnosisExchange=this;
+                try { record(event); } finally { diagnosisExchange=null; }
+                evidence=diagnosisCaptureFailed ? null : lastEvidence;
+            }
+            if(evidence==null) throw new AgentAuditSession.ModelFailure("capture_unavailable");
+            return new AgentAuditSession.ToolResult(data,null,evidence);
+        }
+
         public void stop() {
             stopped=true;
             long active=handle;
@@ -629,6 +690,14 @@ public final class ObdService extends Service {
             });
         }
     }
+
+    /** REQ-061: read by the normal polling in addition to the selection; worker thread only writes it. */
+    private volatile SignalRecord signalRecord;
+    private void endSignalRecord(SignalRecord job) {
+        if(signalRecord!=job) return;
+        signalRecord=null; synchronized(recordLock) { diagnosisCapturing=false; }
+    }
+    private static double rounded(double value) { return Math.round(value*1000)/1000.0; }
 
     /** A diagnosis-only stream never changes the user's active recording or export settings. */
     private void prepareDiagnosisCapture() {
@@ -950,16 +1019,20 @@ public final class ObdService extends Service {
                 }
                 if(!unsupported) eligible.add(candidate);
             }
+            SignalRecord job=live ? signalRecord : null; java.util.Set<String> extra=new java.util.HashSet<>();
+            if(job!=null && job.over(now)) job=null; // the time is up, only the summary is still due (REQ-061.8)
+            if(job!=null) for(String key:job.keys()) if(!eligible.contains(key)) { eligible.add(key); extra.add(key); } // REQ-061.1
             if(live) { gapApply(gap.select(eligible,smartRunning)); gapApply(gap.tick(now)); } // REQ-037.1: Smart retry waits count toward the gap
             if(live && gap.idleExpired(now)) { idle(token); return; } // REQ-037.4
-            if(selected.length()==0 && !(live && gap.active())) return;
+            if(eligible.isEmpty() && !(live && gap.active())) return;
             if(live && gap.active()) { semantic=gap.nextProbe(now); wait=gap.probeWait(now); probe=semantic!=null; } // REQ-037.2: during a gap only a previously successful selected signal, at most every 5 s
             else synchronized(due) { semantic=PollSchedule.next(eligible,due,now); wait=PollSchedule.waitMs(eligible,due,now); }
             if(semantic!=null) {
                 if(probe) { gapProbes++; publishGap(); }
                 long started=SystemClock.elapsedRealtime();
                 JSONObject result=execute("read",semantic); long ended=SystemClock.elapsedRealtime();
-                if(token==generation) { updateValue(semantic,result); if(live) gapObserve(semantic,result,started,ended,eligible); }
+                if(job!=null) { JSONObject data=result.optJSONObject("data"); job.observe(semantic,MeasurementGap.finite(result) ? data.optDouble("value") : Double.NaN,data!=null && data.optBoolean("transitional"),ended); }
+                if(token==generation) { if(!extra.contains(semantic)) updateValue(semantic,result); if(live) gapObserve(semantic,result,started,ended,eligible); }
                 synchronized(due) { due.put(semantic,SystemClock.elapsedRealtime()+PollSchedule.period(intervals.get(semantic))); }
                 wait=live && gap.active() ? gap.probeWait(SystemClock.elapsedRealtime()) : 0; // normal polling resumes right behind the first finite value
             }

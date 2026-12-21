@@ -147,7 +147,7 @@ fn select(core: &mut MobileCore<FakeExchange>, recording: &TempRecording) {
 
 #[test]
 // REQ-041.1
-fn req_041_1_interface_has_five_tools_and_info_and_listing_send_nothing() {
+fn req_041_1_interface_has_six_tools_and_info_and_listing_send_nothing() {
     let (mut core, state) = ready();
     let definitions = run(&mut core, "assistant.tools", "");
     assert_eq!(definitions["ok"], true);
@@ -164,6 +164,7 @@ fn req_041_1_interface_has_five_tools_and_info_and_listing_send_nothing() {
             "vehicle_info",
             "signal_list",
             "signal_read",
+            "signal_record",
             "dtc_scan",
             "recording_inspect"
         ]
@@ -502,6 +503,60 @@ fn req_041_6_one_diagnosis_has_max_reads_one_scan_time_limit_and_cancellation() 
     assert!(commands(&state).is_empty());
     begin(&mut core);
     assert_eq!(read(&mut core, &rpm)["outcome"], "ok");
+}
+
+#[test]
+// REQ-061.1, REQ-061.6
+fn req_061_a_signal_recording_is_checked_and_sends_nothing_itself() {
+    let (mut core, state) = ready();
+    let listing = list(&mut core);
+    let rpm = id_of(&listing, "engine.rpm");
+    let knowledge = id_of(&listing, KNOWLEDGE_SIGNAL);
+    let record = |core: &mut MobileCore<FakeExchange>, signals: Value, seconds: Value| {
+        call(
+            core,
+            json!({"tool":"signal_record","arguments":{"signals":signals,"seconds":seconds}}),
+        )
+    };
+    assert_eq!(
+        record(&mut core, json!([rpm]), json!(60))["reason"],
+        "no_diagnosis"
+    );
+    begin(&mut core);
+    let admitted = record(&mut core, json!([rpm, knowledge]), json!(600));
+    assert_eq!(admitted["outcome"], "ok", "{admitted}");
+    assert_eq!(admitted["seconds"], 600);
+    assert_eq!(admitted["signals"][0]["key"], "engine.rpm");
+    assert_eq!(admitted["signals"][1]["semantic"], KNOWLEDGE_SIGNAL);
+    for (signals, seconds, reason) in [
+        (json!([]), json!(60), "malformed_arguments"),
+        (json!([rpm, rpm]), json!(60), "malformed_arguments"),
+        (
+            json!(vec![rpm.clone(); 9]),
+            json!(60),
+            "malformed_arguments",
+        ),
+        (json!([rpm]), json!(9), "malformed_arguments"),
+        (json!([rpm]), json!(601), "malformed_arguments"),
+        (json!([rpm]), json!(60.5), "malformed_arguments"),
+        (json!([rpm, "s0.0"]), json!(60), "expired_signal"),
+        (json!(["engine.rpm"]), json!(60), "unknown_signal"),
+    ] {
+        let refused = record(&mut core, signals.clone(), seconds.clone());
+        assert_eq!(refused["outcome"], "refused", "{signals} {seconds}");
+        assert_eq!(refused["reason"], reason, "{signals} {seconds}: {refused}");
+    }
+    let rate = call(
+        &mut core,
+        json!({"tool":"signal_record","arguments":{"signals":[rpm],"seconds":60,"interval_ms":1}}),
+    );
+    assert_eq!(rate["reason"], "unsafe", "{rate}");
+    core.cancel_handle().cancel();
+    assert_eq!(
+        record(&mut core, json!([rpm]), json!(60))["outcome"],
+        "cancelled"
+    );
+    assert!(commands(&state).is_empty(), "sent {:?}", wires(&state));
 }
 
 #[test]
