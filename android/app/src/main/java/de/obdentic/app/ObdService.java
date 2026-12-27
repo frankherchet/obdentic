@@ -500,7 +500,20 @@ public final class ObdService extends Service {
         private volatile long deadline = Long.MAX_VALUE;
         private boolean begun;
 
-        LiveDiagnosisSource(int token, Link link) { this.token=token; this.link=link; this.epoch=diagnosisEpoch; }
+        LiveDiagnosisSource(int token, Link link) { this(token,link,diagnosisEpoch); }
+        private LiveDiagnosisSource(int token, Link link, long epoch) { this.token=token; this.link=link; this.epoch=epoch; }
+        /** REQ-062.8: a further run of the conversation stays bound to this session; after a reconnect its gate refuses it. */
+        public RecordingDiagnosis.LiveSource followUp() { return new LiveDiagnosisSource(token,link,epoch); }
+
+        /** REQ-062.4: a delivered message starts the live budget and the time limit anew; no vehicle traffic. */
+        public void renew(long deadlineMs) throws Exception {
+            deadline=deadlineMs;
+            await(worker.submit(() -> {
+                if(token!=generation || !execute("assistant.begin","").optBoolean("ok")) throw new AgentAuditSession.ModelFailure("session_changed");
+                if(stopped) NativeCore.cancel(handle);
+                return null;
+            }));
+        }
 
         public String gate() {
             if(SystemClock.elapsedRealtime()>=deadline) return "timeout";
@@ -533,6 +546,10 @@ public final class ObdService extends Service {
                     });
                 } catch(RuntimeException e) { diagnosisQueued=false; throw e; }
             }
+            return await(future);
+        }
+
+        private <T> T await(Future<T> future) throws Exception {
             for(;;) {
                 try { return future.get(); }
                 catch(InterruptedException e) { stop(); }
@@ -693,7 +710,7 @@ public final class ObdService extends Service {
             stop();
             if(worker.isShutdown()) return;
             synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
-            worker.execute(() -> {
+            Future<?> released=worker.submit(() -> {
                 synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
                 synchronized(recordLock) {
                     if(diagnosisCapture!=null) {
@@ -703,6 +720,9 @@ public final class ObdService extends Service {
                 }
                 synchronized(diagnosisLock) { if(diagnosisOwner==this) diagnosisOwner=null; }
             });
+            // The run is over only once the session is free again, so a follow-up can start at once (REQ-062.3).
+            try { released.get(10,TimeUnit.SECONDS); }
+            catch(InterruptedException | ExecutionException | TimeoutException ignored) { }
         }
     }
 

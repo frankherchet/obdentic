@@ -33,6 +33,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
     private volatile FutureTask<ChatGptAccount.Token> tokenTask;
 
     public ChatGptRecordingModel(ChatGptAccount account) { this.account = account; }
+    @Override public RecordingModelClient next() { return new ChatGptRecordingModel(account); }
     @Override public String model() { return MODEL; }
     @Override public boolean eligible() {
         ChatGptAccount.Snapshot snapshot = account.snapshot();

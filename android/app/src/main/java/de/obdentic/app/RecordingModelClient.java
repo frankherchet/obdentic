@@ -10,4 +10,6 @@ public interface RecordingModelClient {
     void cancel();
     boolean eligible();
     String model();
+    /** The client for a further run of the same conversation; a cancelled client is not reused. */
+    default RecordingModelClient next() { return this; }
 }

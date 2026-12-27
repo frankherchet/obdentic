@@ -57,7 +57,7 @@ final class LiveDiagnosisAcceptance {
         }
     }
 
-    static void run(Instrumentation inst, RecordingDiagnosisAcceptance.AuditLog audit) throws Exception {
+    static void run(Instrumentation inst, RecordingDiagnosisAcceptance.AuditLog audit, FollowUpAcceptance.Sessions sessions) throws Exception {
         Context context = inst.getTargetContext();
         ObdService service = ObdService.current;
         ObdService.Connector connector = service.connector;
@@ -84,6 +84,7 @@ final class LiveDiagnosisAcceptance {
             recordingRefusedOrStopped(context, service, link); // after the checks that look up the only 'cancelled' audit
             providerFailures(context, service, link, audit);
             reconnect(inst, service, context, link);
+            FollowUpAcceptance.run(inst, service, connect(inst, service, 22), sessions);
         } finally {
             service.disconnect();
             service.connector = connector; service.vehicles = vehicles;
@@ -104,7 +105,7 @@ final class LiveDiagnosisAcceptance {
         return link;
     }
 
-    // #410/#418: one tap opens the full-screen agent window, which starts without a typed question.
+    // #410/#418, REQ-059.1: one tap opens the full-screen agent window; the start needs no typed question.
     private static void ui(Instrumentation inst, SharedFixtureLink link) throws Exception {
         inst.runOnMainSync(() -> {
             MainActivity activity = MainActivity.resumed;
@@ -121,7 +122,7 @@ final class LiveDiagnosisAcceptance {
                 AgentActivity window = AgentActivity.resumed;
                 if (window == null) return;
                 android.view.View root = window.getWindow().getDecorView();
-                require(!hasEditText(root), "#410 the agent window needs no text input");
+                require(typedNothing(root), "REQ-059.1 the start needs no text input; the follow-up line stays empty");
                 // REQ-059.1 / #413: a full-screen window with the budget line and its first step, or the outcome without an eligible test account
                 started.set(root.getWidth() > 0 && containsText(root, "Laufzeit ") && containsText(root, "Werkzeuge ")
                     && (containsText(root, "Live-Sitzung") || containsText(root, "Kein berechtigtes ChatGPT-Konto")));
@@ -167,13 +168,13 @@ final class LiveDiagnosisAcceptance {
         await(() -> service.liveDiagnosisSource().gate() == null, "live source released");
     }
 
-    private static boolean hasEditText(android.view.View view) {
-        if (view instanceof android.widget.EditText) return true;
+    private static boolean typedNothing(android.view.View view) {
+        if (view instanceof android.widget.EditText) return ((android.widget.EditText) view).getText().length() == 0;
         if (view instanceof android.view.ViewGroup) {
             android.view.ViewGroup group = (android.view.ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) if (hasEditText(group.getChildAt(i))) return true;
+            for (int i = 0; i < group.getChildCount(); i++) if (!typedNothing(group.getChildAt(i))) return false;
         }
-        return false;
+        return true;
     }
 
     private static boolean containsText(android.view.View view, String part) {

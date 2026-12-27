@@ -1028,7 +1028,7 @@ erreichbar, bis die nächste startet. Die Anzeige ändert nichts daran, was gese
 Der Start ist deine Zustimmung zur Übertragung; es gibt keine Vorschau pro Anfrage.
 Das Protokoll hält jede gesendete Anfrage genau fest. ChatGPT erhält die
 feste Aufgabe „Prüfe mein Auto“ und ausgewählte strukturierte Fakten, keine vollständige Aufnahme,
-Rohdaten, Fahrzeugkennungen oder Modelltexte aus vorherigen Antworten. Jede Folgeanfrage
+Rohdaten oder Fahrzeugkennungen; von früheren Modelltexten nur geprüfte, angezeigte Antworten. Jede Folgeanfrage
 enthält den bisherigen Verlauf (#416): die früheren, geprüften Werkzeugaufrufe mit ihren
 Ergebnissen in derselben geschlossenen Faktenform, danach die aktuellen Fakten. So arbeitet
 ChatGPT in mehreren Schritten, statt denselben Aufruf zu wiederholen; eine Antwort darf mehrere Aufrufe enthalten.
@@ -1042,6 +1042,30 @@ automatisch wiederholt. Die lokale Prüfung kann das Audit ohne Modell oder
 Fahrzeug nachvollziehen. `SharedDiagnosisRunner` prüft die Aufnahme-Diagnose
 mit der synthetischen EGR/MAF-Aufnahme ohne Cloud- oder Fahrzeugzugriff.
 
+### Nachfragen (REQ-062)
+
+Unten im Agentenfenster steht eine optionale Eingabezeile (höchstens 500 Zeichen) mit **Senden**, für
+Aufnahme- und Live-Diagnose. Diktieren übernimmt die Tastatur; die App verlangt keine Mikrofonberechtigung.
+Senden ist die Zustimmung, die Nachricht unverändert an ChatGPT zu übertragen; Text mit Zugangsdaten
+des Kontos wird nicht gesendet. Die Nachricht erscheint als eigene Zeile im Verlauf und in der Kopie.
+
+- **Während eines Laufs** wartet sie und geht nach allen begonnenen Werkzeugaufrufen (auch einer
+  Signalaufzeichnung) mit der nächsten Anfrage mit. Ist die laufende Antwort schon die letzte, wird sie
+  angezeigt und die Nachricht folgt in einer weiteren Anfrage.
+- **Nach einem Lauf** startet sie einen neuen Lauf derselben Unterhaltung mit eigenem Protokoll, auch nach
+  Verlassen und erneutem Öffnen des Fensters. Die Unterhaltung endet erst mit dem nächsten
+  Ein-Tipp-Start oder dem Ende der App.
+- Mit jeder übertragenen Nachricht beginnen die 30 Minuten, die 50 Anfragen, die 100 Werkzeugvorschläge
+  und das Live-Budget (100 Messwertabfragen, ein Fehlerspeicher-Scan) neu.
+- Jede Folgeanfrage enthält in ursprünglicher Reihenfolge die feste Aufgabe, die geprüften Werkzeugaufrufe
+  mit Ergebnissen, die angezeigten Antworten und deine Nachrichten, danach die aktuellen Fakten.
+
+Kommt auf eine Nachricht keine Antwort (Abbruch, Netzwerk, Nutzungslimit, Konto, Protokollordner), steht
+sie wieder in der Eingabezeile; nichts wird automatisch wiederholt. Nach dem Trennen oder Wechseln der
+Live-Verbindung oder ohne die Aufnahmedatei wird nichts mehr gesendet: Starte eine neue Diagnose. Das
+gilt auch, wenn die Unterhaltung mehr als 128 KiB bräuchte; sie wird nicht gekürzt. Nachrichten ändern
+keine Fähigkeit: Die Werkzeuge bleiben nur lesend.
+
 ## Diagnose in der Live-Verbindung (REQ-051)
 
 Tippe unter **Diagnose** auf **Live-Diagnose starten**; die Diagnose startet
@@ -1052,7 +1076,7 @@ erhält ChatGPT für den betroffenen Lesevorgang das Ergebnis „busy“ und kan
 
 Die App liest nur verfügbare Messwerte und Fehlercodes. Sie ändert keine
 Diagnosesitzung und löscht keine Fehler. Der Start ist die Zustimmung zur
-Übertragung; es gibt keine Vorschau pro Anfrage. Die Grenzen sind 30 Minuten ab Diagnosestart,
+Übertragung; es gibt keine Vorschau pro Anfrage. Die Grenzen sind 30 Minuten ab Diagnosestart oder der letzten übertragenen Nachfrage,
 50 Modellanfragen, 100 Werkzeugvorschläge (davon höchstens 100 Messwertabfragen und ein Fehlerspeicher-Scan)
 und 128 KiB pro Anfrage; wenn
 eine Grenze der Live-Verbindung früher greift, gilt diese. Ein Abbruch stoppt

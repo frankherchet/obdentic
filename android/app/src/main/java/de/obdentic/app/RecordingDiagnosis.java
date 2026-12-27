@@ -45,12 +45,12 @@ public final class RecordingDiagnosis {
     public static final class Step {
         public static final String RUNNING = "running", DONE = "done", FAILED = "failed", WARNING = "warning";
         public final int id;
-        /** Milliseconds since the diagnosis started; the duration is -1 while the step runs. */
+        /** Milliseconds since the conversation started; the duration is -1 while the step runs. */
         public final long startedMs, durationMs;
         public final String title, detail, state;
         /** Expandable details stay collapsed until tapped; streamed model text is always shown. */
         public final boolean expandable;
-        /** Model requests and tool proposals used so far, out of {@link #REQUESTS} and {@link #PROPOSALS}. */
+        /** Model requests and tool proposals used since the start or the last delivered message, out of {@link #REQUESTS} and {@link #PROPOSALS}. */
         public final int requests, tools;
         /** Milliseconds left of the diagnosis deadline, or -1 before the deadline has started (recording: first request). */
         public final long remainingMs;
@@ -74,6 +74,10 @@ public final class RecordingDiagnosis {
         JSONObject begin(long deadlineMs) throws Exception;
         /** @param progress seconds a signal recording has run so far, called on the calling thread (REQ-061.4) */
         AgentAuditSession.ToolResult tool(String name, String args, RecordProgress progress) throws Exception;
+        /** REQ-062.4: the live budget and the time limit start anew. */
+        void renew(long deadlineMs) throws Exception;
+        /** A source for a further run of the same conversation, pinned to the same session (REQ-062.8). */
+        LiveSource followUp();
         void stop();
         void close();
     }
@@ -82,6 +86,9 @@ public final class RecordingDiagnosis {
     private final File source;
     private LiveSource live;
     private LiveDiagnosisFacts liveFacts;
+    private final Conversation talk;
+    /** The run this one continues; it must have ended before this one touches the conversation or the session. */
+    private RecordingDiagnosis previous;
     private final java.util.concurrent.atomic.AtomicBoolean notified = new java.util.concurrent.atomic.AtomicBoolean();
     private final RecordingModelClient model;
     private final boolean cloud;
@@ -91,12 +98,10 @@ public final class RecordingDiagnosis {
     private final AtomicReference<String> stop = new AtomicReference<>();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private volatile long deadline = Long.MAX_VALUE;
+    private java.util.concurrent.ScheduledFuture<?> timeLimit;
     private volatile Thread worker;
-    private RecordingDiagnosisFacts facts;
     private String finding = "";
-    private volatile long started;
     private volatile int usedRequests, usedTools;
-    private final java.util.concurrent.atomic.AtomicInteger stepIds = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.ConcurrentHashMap<Integer, Long> stepStarts = new java.util.concurrent.ConcurrentHashMap<>();
 
     public RecordingDiagnosis(Context context, File source, RecordingModelClient model, boolean cloud, View view) {
@@ -104,9 +109,42 @@ public final class RecordingDiagnosis {
     }
 
     public RecordingDiagnosis(Context context, File source, RecordingModelClient model, boolean cloud, View view, long timeMs, int requestBytes) {
+        this(context, source, model, cloud, view, timeMs, requestBytes, new Conversation());
+    }
+
+    private RecordingDiagnosis(Context context, File source, RecordingModelClient model, boolean cloud, View view, long timeMs, int requestBytes, Conversation talk) {
         this.context = context.getApplicationContext(); this.source = source; this.model = model; this.cloud = cloud; this.view = view;
         this.timeMs = timeMs;
         this.requestBytes = requestBytes;
+        this.talk = talk;
+    }
+
+    /** The first run of a conversation that {@link AgentRun} keeps for follow-ups. */
+    static RecordingDiagnosis recording(Context context, File source, RecordingModelClient model, View view, Conversation talk) {
+        return new RecordingDiagnosis(context, source, model, true, view, TIME_MS, BYTES, talk);
+    }
+
+    static RecordingDiagnosis live(Context context, LiveSource source, RecordingModelClient model, View view, Conversation talk) {
+        return new RecordingDiagnosis(context, null, model, true, view, TIME_MS, BYTES, talk).bind(source);
+    }
+
+    /** REQ-062.3: a further run of the same conversation, with fresh limits and its own audit session. */
+    RecordingDiagnosis followUp(View view) {
+        RecordingDiagnosis next = new RecordingDiagnosis(context, source, model.next(), cloud, view, timeMs, requestBytes, talk);
+        if (live != null) next.bind(live.followUp());
+        next.previous = this;
+        return next;
+    }
+
+    /** REQ-062.8: the live session of the conversation is gone, or its recording is; then nothing may be sent. */
+    boolean sourceGone() {
+        return live == null ? source == null || !source.isFile() : "session_changed".equals(live.followUp().gate());
+    }
+
+    private RecordingDiagnosis bind(LiveSource session) {
+        live = session;
+        liveFacts = talk.liveFacts;
+        return this;
     }
 
     public static RecordingDiagnosis live(Context context, LiveSource source, RecordingModelClient model, boolean cloud, View view) {
@@ -115,16 +153,12 @@ public final class RecordingDiagnosis {
 
     public static RecordingDiagnosis live(Context context, LiveSource source, RecordingModelClient model, boolean cloud, View view, long timeMs, int requestBytes) {
         if (source == null) throw new IllegalArgumentException("live source required");
-        RecordingDiagnosis diagnosis = new RecordingDiagnosis(context, null, model, cloud, view, timeMs, requestBytes);
-        diagnosis.live = source;
-        diagnosis.liveFacts = new LiveDiagnosisFacts();
-        return diagnosis;
+        return new RecordingDiagnosis(context, null, model, cloud, view, timeMs, requestBytes).bind(source);
     }
 
     /** Starting is the user's consent to send the diagnostic facts to ChatGPT (#410); the audit records it. */
     public synchronized boolean start() {
         if (worker != null) return false;
-        started = SystemClock.elapsedRealtime();
         worker = new Thread(this::run, "recording-diagnosis");
         worker.start();
         return true;
@@ -170,11 +204,14 @@ public final class RecordingDiagnosis {
         long core = 0;
         String outcome;
         try {
+            if (previous != null) {
+                if (previous.worker != null) previous.worker.join();
+                previous = null;
+            }
             check();
             if (!model.eligible()) throw failure("account_unavailable");
             if (live != null) {
-                deadline = SystemClock.elapsedRealtime() + timeMs;
-                timer.schedule(() -> stop("timeout"), timeMs, TimeUnit.MILLISECONDS);
+                limitTime(SystemClock.elapsedRealtime() + timeMs);
                 timer.scheduleAtFixedRate(() -> {
                     if (stop.get() != null) return;
                     String gate = liveGate();
@@ -197,9 +234,11 @@ public final class RecordingDiagnosis {
                 outcome = diagnose(audit, null, null);
             } else {
             int recording = open("Aufnahme prüfen", source.getName(), false);
-            core = NativeCore.create((command, wait) -> { throw new IOException("No transport in recording diagnosis"); });
-            JSONObject catalog = nativeCall(core, "catalog", "").getJSONObject("data");
-            String pin = catalog.optString("knowledge_revision", "unavailable");
+            String pin = talk.knowledgePin;
+            if (talk.recording == null) {
+                core = NativeCore.create((command, wait) -> { throw new IOException("No transport in recording diagnosis"); });
+                pin = nativeCall(core, "catalog", "").getJSONObject("data").optString("knowledge_revision", "unavailable");
+            }
             audit = AgentAuditSession.begin(context, new JSONObject()
                 .put("runtime_version", "recording-diagnosis-v1")
                 .put("build_version", context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName)
@@ -209,44 +248,9 @@ public final class RecordingDiagnosis {
                     .put("deadline_ms", timeMs).put("request_bytes", requestBytes)));
             audit.observe(this::auditTiming);
             check();
-            if (!nativeCall(core, "assistant.recording.select", source.getPath()).optBoolean("ok")) throw failure("recording_unavailable");
-            if (!nativeCall(core, "assistant.begin", "").optBoolean("ok")) throw failure("recording_unavailable");
-            final long handle = core;
-            JSONObject[] inspected = new JSONObject[1];
-            JSONObject reference = new JSONObject().put("recording_ref", source.getName());
-            int preflight = open(toolTitle(TOOL, "{}"), "", true);
-            try {
-            audit.runTool("turn1", null, "preflight", TOOL, "{}", true, "recording_preflight", () -> {
-                check();
-                inspected[0] = nativeCall(handle, "assistant.tool", "{\"tool\":\"recording_inspect\"}").getJSONObject("data");
-                JSONObject result = inspected[0];
-                if ("ok".equals(result.optString("outcome"))) {
-                    facts = RecordingDiagnosisFacts.from(result);
-                    reference.put("source_sha256", result.getJSONObject("recording").getString("source_sha256"));
-                    JSONArray locations = new JSONArray();
-                    for (int i = 0; i < facts.evidence.length(); i++) {
-                        JSONObject evidence = facts.evidence.getJSONObject(i);
-                        locations.put(new JSONObject().put("number", evidence.getInt("number"))
-                            .put("event_line", evidence.getInt("event_line"))
-                            .put("offset_us", evidence.optLong("offset_us", -1) < 0 ? JSONObject.NULL : evidence.opt("offset_us"))
-                            .put("recorded_at", evidence.has("recorded_at") ? evidence.opt("recorded_at") : JSONObject.NULL));
-                    }
-                    reference.put("evidence", locations);
-                }
-                return new AgentAuditSession.ToolResult(result, null, facts == null ? null : reference);
-            });
-            } catch (IOException | RuntimeException e) {
-                emit(preflight, Step.FAILED, toolTitle(TOOL, "{}") + " · fehlgeschlagen", "", true);
-                throw e;
-            }
-            JSONObject raw = inspected[0];
-            emit(preflight, "ok".equals(raw.optString("outcome")) ? Step.DONE : Step.FAILED,
-                toolTitle(TOOL, "{}") + " · " + toolSummary(TOOL, raw), pretty(raw), true);
-            if (!"ok".equals(raw.optString("outcome"))) {
-                throw failure("knowledge_pin_mismatch".equals(raw.optString("reason")) ? "knowledge_pin_mismatch" : "recording_unavailable");
-            }
+            if (talk.recording == null) preflight(audit, core, pin);
             emit(recording, Step.DONE, "Aufnahme bereit · Protokoll angelegt", source.getName(), false);
-            outcome = diagnose(audit, raw, reference);
+            outcome = diagnose(audit, talk.recording, talk.reference);
             }
         } catch (AgentAuditSession.ModelFailure e) { outcome = e.outcome; }
         catch (InterruptedException e) { outcome = stop.get() == null ? "cancelled" : stop.get(); }
@@ -271,22 +275,82 @@ public final class RecordingDiagnosis {
             try { audit.finish(outcome); }
             catch (IOException e) { outcome = "audit_failed"; }
         }
+        if ("completed".equals(outcome)) {
+            try { talk.answer(finding); }
+            catch (JSONException e) { outcome = "invalid_recording_or_response"; }
+        }
         if (notified.compareAndSet(false, true))
-            view.finished(outcome, "completed".equals(outcome) ? finding : "", live != null ? liveFacts.evidence : facts == null ? new JSONArray() : facts.evidence);
+            view.finished(outcome, "completed".equals(outcome) ? finding : "", live != null ? liveFacts.evidence : talk.facts == null ? new JSONArray() : talk.facts.evidence);
     }
 
-    private String diagnose(AgentAuditSession audit, JSONObject raw, JSONObject reference) throws IOException, JSONException, InterruptedException {
-        boolean hasFacts = false;
-        JSONObject sharing = live == null ? facts.wire : liveFacts.wire();
-        int proposals = 0;
+    /** Read the fixed recording once; only a successful result enters the conversation. */
+    private void preflight(AgentAuditSession audit, long core, String pin) throws Exception {
+        if (!nativeCall(core, "assistant.recording.select", source.getPath()).optBoolean("ok")) throw failure("recording_unavailable");
+        if (!nativeCall(core, "assistant.begin", "").optBoolean("ok")) throw failure("recording_unavailable");
+        JSONObject[] inspected = new JSONObject[1];
+        JSONObject reference = new JSONObject().put("recording_ref", source.getName());
+        int step = open(toolTitle(TOOL, "{}"), "", true);
+        try {
+            audit.runTool("turn1", null, "preflight", TOOL, "{}", true, "recording_preflight", () -> {
+                check();
+                inspected[0] = nativeCall(core, "assistant.tool", "{\"tool\":\"recording_inspect\"}").getJSONObject("data");
+                JSONObject result = inspected[0];
+                if ("ok".equals(result.optString("outcome"))) {
+                    talk.facts = RecordingDiagnosisFacts.from(result);
+                    reference.put("source_sha256", result.getJSONObject("recording").getString("source_sha256"));
+                    JSONArray locations = new JSONArray();
+                    for (int i = 0; i < talk.facts.evidence.length(); i++) {
+                        JSONObject evidence = talk.facts.evidence.getJSONObject(i);
+                        locations.put(new JSONObject().put("number", evidence.getInt("number"))
+                            .put("event_line", evidence.getInt("event_line"))
+                            .put("offset_us", evidence.optLong("offset_us", -1) < 0 ? JSONObject.NULL : evidence.opt("offset_us"))
+                            .put("recorded_at", evidence.has("recorded_at") ? evidence.opt("recorded_at") : JSONObject.NULL));
+                    }
+                    reference.put("evidence", locations);
+                }
+                return new AgentAuditSession.ToolResult(result, null, talk.facts == null ? null : reference);
+            });
+        } catch (IOException | RuntimeException e) {
+            emit(step, Step.FAILED, toolTitle(TOOL, "{}") + " · fehlgeschlagen", "", true);
+            throw e;
+        }
+        JSONObject raw = inspected[0];
+        emit(step, "ok".equals(raw.optString("outcome")) ? Step.DONE : Step.FAILED,
+            toolTitle(TOOL, "{}") + " · " + toolSummary(TOOL, raw), pretty(raw), true);
+        if (!"ok".equals(raw.optString("outcome")))
+            throw failure("knowledge_pin_mismatch".equals(raw.optString("reason")) ? "knowledge_pin_mismatch" : "recording_unavailable");
+        talk.recording = raw;
+        talk.reference = reference;
+        talk.knowledgePin = pin;
+    }
+
+    private void limitTime(long until) {
+        if (timeLimit != null) timeLimit.cancel(false);
+        deadline = until;
+        timeLimit = timer.schedule(() -> stop("timeout"), until - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS);
+    }
+
+    private String diagnose(AgentAuditSession audit, JSONObject raw, JSONObject reference) throws Exception {
+        JSONObject sharing = live == null ? talk.facts.wire : liveFacts.wire();
+        // attempt and proposals count against the limits and start anew with a delivered message; requested and proposed name audit entries
+        int attempt = 0, proposals = 0, requested = 0, proposed = 0;
         boolean disclosed = false;
         int busyRounds = 0;
-        // #416: the conversation so far, as validated function calls and their closed results; never model text (REQ-050.14)
-        final JSONArray history = new JSONArray();
-        for (int attempt = 1; attempt <= REQUESTS; attempt++) {
+        for (;;) {
             check();
+            java.util.List<Conversation.Message> messages = talk.deliver();
+            for (Conversation.Message message : messages) delivering(message);
+            if (!messages.isEmpty() && requested > 0) { // REQ-062.4: a run's first request starts with fresh limits anyway
+                long until = SystemClock.elapsedRealtime() + timeMs;
+                if (live != null) live.renew(until);
+                limitTime(until);
+                attempt = proposals = busyRounds = 0;
+                usedRequests = usedTools = 0;
+            }
+            if (attempt == REQUESTS) return "request_limit";
+            attempt++;
             if (live != null) sharing = liveFacts.wire();
-            JSONObject request = request(history, hasFacts, sharing);
+            JSONObject request = request(talk.hasFacts, sharing);
             String requestTitle = "Anfrage " + attempt + " von " + REQUESTS + " an ChatGPT · " + kib(size(request));
             if (size(request) > requestBytes) {
                 emit(open(requestTitle, "", false), Step.FAILED, requestTitle + " · größer als " + kib(requestBytes) + ", nicht gesendet", "", false);
@@ -302,12 +366,9 @@ public final class RecordingDiagnosis {
             final int[] textStep = {0};
             final StringBuilder streamed = new StringBuilder();
             final String approvedRequest = request.toString();
-            final boolean approvedHasFacts = hasFacts;
-            if (attempt == 1 && live == null) {
-                deadline = SystemClock.elapsedRealtime() + timeMs;
-                timer.schedule(() -> stop("timeout"), timeMs, TimeUnit.MILLISECONDS);
-            }
-            String requestId = "request" + attempt;
+            final boolean approvedHasFacts = talk.hasFacts;
+            if (deadline == Long.MAX_VALUE) limitTime(SystemClock.elapsedRealtime() + timeMs); // recording: from the first request
+            String requestId = "request" + ++requested;
             Reply reply = new Reply();
             AtomicReference<String> failure = new AtomicReference<>();
             try {
@@ -316,7 +377,7 @@ public final class RecordingDiagnosis {
                         check();
                         model.stream(json, deadline, () -> {
                             check();
-                            if (live != null && !liveRequestStillCurrent(approvedRequest, history, approvedHasFacts))
+                            if (live != null && !liveRequestStillCurrent(approvedRequest, approvedHasFacts))
                                 throw failure("evidence_changed");
                         }, sent, event -> {
                             try {
@@ -346,6 +407,7 @@ public final class RecordingDiagnosis {
                 if (failure.get() == null || audit.failed()) throw e;
                 return failure.get();
             }
+            talk.delivered();
             emit(requestStep, Step.DONE, requestTitle + " · Antwort erhalten", pretty(request), true);
             JSONArray output = reply.response.optJSONArray("output");
             if (output == null) return "incomplete";
@@ -374,6 +436,7 @@ public final class RecordingDiagnosis {
                         return "tool_limit";
                     }
                     proposals++;
+                    proposed++;
                     usedTools = proposals;
                     String name = item.optString("name"), args = item.optString("arguments");
                     String namespace = item.optString("namespace");
@@ -386,7 +449,7 @@ public final class RecordingDiagnosis {
                     final int toolStep = open(toolTitle(name, args), "Argumente: " + args, true);
                     final int factsBefore = live == null ? 0 : liveFacts.factCount(), outcomesBefore = live == null ? 0 : liveFacts.outcomeCount();
                     try {
-                        audit.runTool("turn1", requestId, "proposal" + proposals, name, args, allowed,
+                        audit.runTool("turn1", requestId, "proposal" + proposed, name, args, allowed,
                             allowed ? (live == null ? "recording_only" : "live_read_only") : "tool_refused", () -> {
                                 try {
                                     check();
@@ -456,11 +519,11 @@ public final class RecordingDiagnosis {
                     // A refused recording is visible as a typed outcome in sharing, not as echoed arguments.
                     if (!("signal_record".equals(name) && "refused".equals(produced.optString("outcome")))) {
                         String callId = item.optString("call_id");
-                        if (!CALL_ID.matcher(callId).matches()) callId = "call" + proposals;
-                        history.put(new JSONObject().put("type", "function_call").put("call_id", callId).put("namespace", namespace)
+                        if (!CALL_ID.matcher(callId).matches()) callId = "call" + ++talk.assignedCallIds;
+                        talk.history.put(new JSONObject().put("type", "function_call").put("call_id", callId).put("namespace", namespace)
                             .put("name", name).put("arguments", args));
-                        history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
-                            .put("output", (live == null ? facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
+                        talk.history.put(new JSONObject().put("type", "function_call_output").put("call_id", callId)
+                            .put("output", (live == null ? talk.facts.wire : liveFacts.result(name, factsBefore, outcomesBefore)).toString()));
                     }
                     called = true;
                     calls++;
@@ -475,24 +538,32 @@ public final class RecordingDiagnosis {
             }
             if (!called) {
                 check();
-                if (!hasFacts || text.length() == 0) return "incomplete";
+                if (!talk.hasFacts || text.length() == 0) return "incomplete";
                 finding = formatFinding(text.toString(), sharing);
                 if (finding.isEmpty()) return "incomplete";
-                return "completed";
+                if (!talk.waiting()) return "completed";
+                talk.answer(finding); // REQ-062.2: shown now; the waiting messages follow in a further request
+                emit(open("Antwort", "", false), Step.DONE, "Antwort", "KI-Einschätzung · keine Messung\n" + finding, false);
+                continue;
             }
-            hasFacts = true;
+            talk.hasFacts = true;
             if (calls > 0 && busyCalls == calls) {
                 // #416: every call met another job; wait for the adapter instead of spending requests, and give up after a few rounds
                 if (++busyRounds >= BUSY_ROUNDS) return "busy";
                 waitWhileBusy();
             } else busyRounds = 0;
         }
-        return "request_limit";
     }
 
-    private JSONObject request(JSONArray history, boolean hasFacts, JSONObject sharing) throws JSONException {
-        if (live != null) return liveRequest(history, hasFacts, sharing);
-        JSONArray input = conversation(history, hasFacts, sharing);
+    /** The waiting line of a message becomes a sent one; {@link AgentRun} marks it again when no reply arrives. */
+    private void delivering(Conversation.Message message) {
+        long end = deadline, left = end == Long.MAX_VALUE ? -1 : Math.max(0, end - SystemClock.elapsedRealtime());
+        view.step(new Step(message.id, message.at, -1, "Du: " + message.text, "", Step.DONE, false, usedRequests, usedTools, left));
+    }
+
+    private JSONObject request(boolean hasFacts, JSONObject sharing) throws JSONException {
+        if (live != null) return liveRequest(hasFacts, sharing);
+        JSONArray input = conversation(hasFacts, sharing);
         JSONObject toolSchema = new JSONObject().put("type", "object").put("properties", new JSONObject())
             .put("required", new JSONArray()).put("additionalProperties", false);
         JSONObject tool = new JSONObject().put("type", "function").put("name", TOOL).put("strict", true)
@@ -506,12 +577,13 @@ public final class RecordingDiagnosis {
     }
 
     /**
-     * The fixed task, then each earlier validated call with its closed result, then the current facts with their freshness.
-     * Provider text, reasoning and invalid arguments never enter a later request (REQ-050.14).
+     * The fixed task, then the conversation in order (validated calls with their closed results, shown answers, delivered
+     * messages), then the current facts with their freshness. Other provider text, reasoning and invalid arguments never
+     * enter a later request (REQ-050.14, REQ-062.5).
      */
-    private static JSONArray conversation(JSONArray history, boolean hasFacts, JSONObject sharing) throws JSONException {
+    private JSONArray conversation(boolean hasFacts, JSONObject sharing) throws JSONException {
         JSONArray input = new JSONArray().put(new JSONObject().put("role", "user").put("content", QUESTION));
-        for (int i = 0; i < history.length(); i++) input.put(history.get(i));
+        talk.appendTo(input);
         if (hasFacts) input.put(new JSONObject().put("role", "user").put("content", sharing.toString()));
         return input;
     }
@@ -538,15 +610,15 @@ public final class RecordingDiagnosis {
         return new JSONObject().put("signals", ids).put("seconds", seconds);
     }
 
-    private boolean liveRequestStillCurrent(String approved, JSONArray history, boolean hasFacts) {
+    private boolean liveRequestStillCurrent(String approved, boolean hasFacts) {
         try {
-            return approved.equals(request(history, hasFacts, liveFacts.wire()).toString());
+            return approved.equals(request(hasFacts, liveFacts.wire()).toString());
         } catch (JSONException e) {
             return false;
         }
     }
 
-    private JSONObject liveRequest(JSONArray history, boolean hasFacts, JSONObject sharing) throws JSONException {
+    private JSONObject liveRequest(boolean hasFacts, JSONObject sharing) throws JSONException {
         JSONArray tools = new JSONArray();
         for (String name : new String[]{"vehicle_info", "signal_list", "signal_read", "signal_record", "dtc_scan"}) {
             boolean read = "signal_read".equals(name);
@@ -570,7 +642,7 @@ public final class RecordingDiagnosis {
                 .put("parameters", new JSONObject().put("type", "object").put("properties", properties)
                     .put("required", required).put("additionalProperties", false)));
         }
-        JSONArray input = conversation(history, hasFacts, sharing);
+        JSONArray input = conversation(hasFacts, sharing);
         return new JSONObject().put("model", model.model()).put("store", false).put("stream", true)
             .put("parallel_tool_calls", true).put("tool_choice", hasFacts ? "auto" : "required")
             .put("tools", new JSONArray().put(new JSONObject().put("type", "namespace").put("name", "live")
@@ -600,10 +672,10 @@ public final class RecordingDiagnosis {
 
     // ------------------------------------------------------------------ #413 visible activity
 
-    private long elapsed() { return SystemClock.elapsedRealtime() - started; }
+    private long elapsed() { return talk.elapsed(); }
 
     private int open(String title, String detail, boolean expandable) {
-        int id = stepIds.incrementAndGet();
+        int id = talk.stepIds.incrementAndGet();
         stepStarts.put(id, elapsed());
         emit(id, Step.RUNNING, title, detail, expandable);
         return id;

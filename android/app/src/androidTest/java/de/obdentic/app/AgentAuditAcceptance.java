@@ -47,7 +47,7 @@ final class AgentAuditAcceptance {
         check.tree = DocumentsContract.buildTreeDocumentUri(check.authority, AuditTestProvider.ROOT_ID);
         try {
             check.grant(); check.fresh(); check.sharedDiagnosis();
-            check.fresh(); LiveDiagnosisAcceptance.run(check.inst, check::readLiveDiagnosis);
+            check.fresh(); LiveDiagnosisAcceptance.run(check.inst, check::readLiveDiagnosis, check::sessionsContaining);
         }
         finally {
             try { check.clear(); } catch (Exception ignored) { }
@@ -733,6 +733,17 @@ final class AgentAuditAcceptance {
             return events;
         }
         throw new AssertionError(version + " audit missing for " + outcome);
+    }
+    private java.util.List<JSONArray> sessionsContaining(String marker) throws Exception {
+        java.util.List<JSONArray> found = new ArrayList<>();
+        for (String[] child : children()) {
+            String all = text(document(child[0]));
+            if (!all.contains(marker)) continue;
+            JSONArray events = new JSONArray();
+            for (String line : all.split("\n")) events.put(new JSONObject(line));
+            found.add(events);
+        }
+        return found;
     }
     private interface SharedReady { boolean get() throws Exception; }
     private static void awaitShared(SharedReady ready) throws Exception {
