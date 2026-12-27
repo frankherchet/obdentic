@@ -12,8 +12,9 @@ import org.json.JSONObject;
  * #419: what the runs of one diagnosis share (REQ-062.3): the closed history, the facts with their evidence numbers and the
  * follow-up messages that are not delivered yet. It lives until the next one-tap start or the end of the process.
  *
- * <p>Its monitor is the one lock of the conversation: a run decides to end, stores its answer and reports the outcome while
- * holding it, so neither a new message nor a cancellation can fall between those steps. {@link AgentRun} uses the same one.
+ * <p>Its monitor is the one lock of the conversation, shared with {@link AgentRun} and taken on the main thread, so it is
+ * never held across storage I/O. A run that decides to end says so under it ({@link #closing}); from then until its
+ * outcome is reported no message is taken and a cancellation changes nothing.
  */
 final class Conversation {
     static final class Message {
@@ -34,6 +35,8 @@ final class Conversation {
     JSONObject recording, reference;
     String knowledgePin;
     boolean hasFacts;
+    /** The running run has decided to end and is writing its audit; guarded by this. */
+    boolean closing;
     /** Correlation ids the app assigns when the provider's is not echoable (REQ-050.14). */
     int assignedCallIds;
     private final ArrayList<Message> waiting = new ArrayList<>(), carried = new ArrayList<>();

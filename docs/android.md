@@ -1060,6 +1060,7 @@ des Kontos wird nicht gesendet. Die Nachricht erscheint als eigene Zeile im Verl
 - Jede Folgeanfrage enthält in ursprünglicher Reihenfolge die feste Aufgabe, die geprüften Werkzeugaufrufe
   mit Ergebnissen, die angezeigten Antworten und deine Nachrichten, danach die aktuellen Fakten.
 
+Während ein Lauf gerade abgeschlossen wird, nimmt er keine Nachricht mehr an; sie bleibt in der Eingabezeile.
 Kommt auf eine Nachricht keine Antwort (Abbruch, Netzwerk, Nutzungslimit, Konto, Protokollordner), steht
 sie wieder in der Eingabezeile; nichts wird automatisch wiederholt. Nach dem Trennen oder Wechseln der
 Live-Verbindung oder ohne die Aufnahmedatei wird nichts mehr gesendet: Starte eine neue Diagnose. Das

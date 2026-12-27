@@ -168,18 +168,19 @@ public final class RecordingDiagnosis {
     public void cancel() { stop("cancelled"); }
 
     private void stop(String status) {
-        synchronized (talk) { // not between a run's decision to end and its report
-            if (stop.compareAndSet(null, status)) {
-                if (live != null) live.stop();
-                Thread running = worker;
-                synchronized (this) {
-                    if (running != null && running != Thread.currentThread() && live == null)
-                        running.interrupt();
-                }
-                model.cancel();
-                if (live != null && notified.compareAndSet(false, true)) view.finished(status, "", new JSONArray());
+        synchronized (talk) { // decides against a run's own end, and reports before anything else touches the conversation
+            if (!stop.compareAndSet(null, status)) return;
+            if (live != null) {
+                live.stop(); // a flag and the core's cancel handle, no I/O
+                if (notified.compareAndSet(false, true)) view.finished(status, "", new JSONArray());
             }
         }
+        Thread running = worker;
+        synchronized (this) {
+            if (running != null && running != Thread.currentThread() && live == null)
+                running.interrupt();
+        }
+        model.cancel();
     }
 
     private void check() {
@@ -272,21 +273,28 @@ public final class RecordingDiagnosis {
             if (core != 0) NativeCore.destroy(core);
             if (live != null) live.close();
         }
-        if (!concluded) conclude(audit, outcome);
+        if (!concluded) report(audit, decide(audit, outcome));
     }
 
-    /** End the audit, keep a shown answer and report the outcome, as one step for messages and cancellation. */
-    private void conclude(AgentAuditSession audit, String outcome) {
+    /** The run ends now: from here on no message is taken and no cancellation changes the outcome. */
+    private String decide(AgentAuditSession audit, String outcome) {
         synchronized (talk) {
             concluded = true;
-            // Clear cancellation interrupt before the final synchronous storage write.
-            Thread.interrupted();
             String stopped = stop.getAndSet("finished");
-            if (stopped != null && (audit == null || !audit.failed())) outcome = stopped;
-            if (audit != null) {
-                try { audit.finish(outcome); }
-                catch (IOException e) { outcome = "audit_failed"; }
-            }
+            if (!notified.get()) talk.closing = true;
+            return stopped != null && (audit == null || !audit.failed()) ? stopped : outcome;
+        }
+    }
+
+    /** End the audit without the conversation lock (the storage may stall), then keep a shown answer and report. */
+    private void report(AgentAuditSession audit, String outcome) {
+        // Clear cancellation interrupt before the final synchronous storage write.
+        Thread.interrupted();
+        if (audit != null) {
+            try { audit.finish(outcome); }
+            catch (IOException e) { outcome = "audit_failed"; }
+        }
+        synchronized (talk) {
             if ("completed".equals(outcome)) {
                 try { talk.answer(finding); }
                 catch (JSONException e) { outcome = "invalid_recording_or_response"; }
@@ -363,10 +371,13 @@ public final class RecordingDiagnosis {
         boolean disclosed = false;
         int busyRounds = 0;
         for (;;) {
-            check();
-            java.util.List<Conversation.Message> messages = talk.deliver();
-            for (Conversation.Message message : messages) delivering(message);
-            // REQ-062.4: the request that carries a message is the first of the new limits, but they start only with its reply
+            java.util.List<Conversation.Message> messages;
+            synchronized (talk) { // a cancellation cannot mark a line unsent and then see it marked sent again
+                check();
+                messages = talk.deliver();
+                for (Conversation.Message message : messages) delivering(message);
+            }
+            // REQ-062.4: the request that carries a message is the first of the new limits; they start when it is dispatched
             // (a run's first request has fresh limits anyway)
             boolean renews = !messages.isEmpty() && requested > 0;
             if (!renews) {
@@ -394,17 +405,21 @@ public final class RecordingDiagnosis {
             final boolean approvedHasFacts = talk.hasFacts;
             if (deadline == Long.MAX_VALUE) limitTime(SystemClock.elapsedRealtime() + timeMs); // recording: from the first request
             String requestId = "request" + ++requested;
+            final long until = renews ? SystemClock.elapsedRealtime() + timeMs : deadline;
             Reply reply = new Reply();
             AtomicReference<String> failure = new AtomicReference<>();
             try {
                 audit.runStreamingModelRequest(request, "turn1", requestId, (json, sent) -> {
                     try {
                         check();
-                        model.stream(json, deadline, () -> {
+                        model.stream(json, until, () -> {
                             check();
                             if (live != null && !liveRequestStillCurrent(approvedRequest, approvedHasFacts))
                                 throw failure("evidence_changed");
-                        }, sent, event -> {
+                        }, !renews ? sent : () -> {
+                            sent.run();
+                            renew(until);
+                        }, event -> {
                             try {
                                 String type = event.optString("type");
                                 audit.recordModelEvent(requestId, type.endsWith(".delta") ? "response_delta" : "response_item", event);
@@ -434,13 +449,8 @@ public final class RecordingDiagnosis {
             }
             talk.delivered();
             if (renews) {
-                long until = SystemClock.elapsedRealtime() + timeMs;
-                if (live != null) live.renew(until);
-                limitTime(until);
                 attempt = 1;
                 proposals = busyRounds = 0;
-                usedRequests = 1;
-                usedTools = 0;
             }
             emit(requestStep, Step.DONE, requestTitle + " · Antwort erhalten", pretty(request), true);
             JSONArray output = reply.response.optJSONArray("output");
@@ -571,20 +581,21 @@ public final class RecordingDiagnosis {
                 }
             }
             if (!called) {
-                synchronized (talk) { // no message and no cancellation between this look and the commit of the answer
+                String ending = null;
+                synchronized (talk) { // no message and no cancellation between this look and what follows from it
                     check();
                     if (!talk.hasFacts || text.length() == 0) return "incomplete";
                     finding = formatFinding(text.toString(), sharing);
                     if (finding.isEmpty()) return "incomplete";
-                    if (!talk.waiting()) {
-                        if (live != null) live.close(); // the session is free once the outcome is reported
-                        conclude(audit, "completed");
-                        return "completed";
-                    }
-                    talk.answer(finding); // REQ-062.2: shown now; the waiting messages follow in a further request
-                    emit(open("Antwort", "", false), Step.DONE, "Antwort", "KI-Einschätzung · keine Messung\n" + finding, false);
+                    if (talk.waiting()) {
+                        talk.answer(finding); // REQ-062.2: shown now; the waiting messages follow in a further request
+                        emit(open("Antwort", "", false), Step.DONE, "Antwort", "KI-Einschätzung · keine Messung\n" + finding, false);
+                    } else ending = decide(audit, "completed");
                 }
-                continue;
+                if (ending == null) continue;
+                if (live != null) live.close(); // the session is free once the outcome is reported
+                report(audit, ending);
+                return ending;
             }
             talk.hasFacts = true;
             if (calls > 0 && busyCalls == calls) {
@@ -593,6 +604,18 @@ public final class RecordingDiagnosis {
                 waitWhileBusy();
             } else busyRounds = 0;
         }
+    }
+
+    /** REQ-062.4: time limit, live budget and the counters shown start anew; on the diagnosis thread, at dispatch. */
+    private void renew(long until) {
+        if (live != null) {
+            try { live.renew(until); }
+            catch (AgentAuditSession.ModelFailure e) { throw e; }
+            catch (Exception e) { throw failure("capture_unavailable"); }
+        }
+        limitTime(until);
+        usedRequests = 1;
+        usedTools = 0;
     }
 
     /** The waiting line of a message becomes a sent one; {@link AgentRun} marks it again when no reply arrives. */

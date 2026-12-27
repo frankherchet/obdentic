@@ -34,6 +34,7 @@ final class FollowUpAcceptance {
         final List<String> requests = java.util.Collections.synchronizedList(new ArrayList<>());
         volatile Script script;
         volatile boolean eligible = true;
+        final List<Long> deadlines = java.util.Collections.synchronizedList(new ArrayList<>());
         Model(Script script) { this.script = script; }
         @Override public String model() { return "synthetic-follow-up"; }
         @Override public boolean eligible() { return eligible; }
@@ -41,6 +42,7 @@ final class FollowUpAcceptance {
         @Override public void stream(String json, long deadline, Runnable beforeSend, Runnable dispatched, Consumer<JSONObject> events) {
             beforeSend.run();
             requests.add(json);
+            deadlines.add(deadline);
             dispatched.run();
             try { script.send(new JSONObject(json), requests.size(), events); }
             catch (RuntimeException e) { throw e; }
@@ -63,6 +65,15 @@ final class FollowUpAcceptance {
         check.live(link);
         check.boundaries();
         check.recording();
+        check.retention();
+    }
+
+    // REQ-045.26: a completed follow-up audit that links evidence expires like every other completed session.
+    private void retention() throws Exception {
+        require(!sessions.containing("conversation_evidence").isEmpty(), "follow-up audits with linked evidence exist");
+        AgentAuditSession.expire(context, System.currentTimeMillis() + 31L * 86_400_000);
+        List<JSONArray> kept = sessions.containing("conversation_evidence");
+        require(kept.isEmpty(), "REQ-062.3, REQ-045.26 completed follow-up audits expire after 30 days: " + kept.size() + " kept");
     }
 
     private void noMicrophone() throws Exception {
@@ -190,30 +201,75 @@ final class FollowUpAcceptance {
         service.connect("AA:BB:CC:00:00:28");
         await(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy")
             && service.liveDiagnosisSource().gate() == null, "session for the boundary checks");
+        closedOnce();
         lateMessage();
+        dispatchedLimits();
         cancelWhileAnswering();
         undeliveredChangesNoLimit();
         malformedAndRefused();
     }
 
-    // REQ-062.2: no message is taken into a run that has already decided to end.
+    // REQ-062.2: once a run has decided to end it takes no message, and ending it does not hold up the window.
     private void lateMessage() throws Exception {
         Model model = new Model((request, attempt, events) -> complete(events, attempt == 1 ? call("vehicle_info", "{}") : answer("SPAET " + attempt)));
         AtomicReference<AgentRun> started = new AtomicReference<>();
-        AtomicReference<Thread> sender = new AtomicReference<>();
-        AtomicReference<Boolean> blocked = new AtomicReference<>();
+        AtomicReference<String> refused = new AtomicReference<>();
+        AtomicReference<Boolean> returned = new AtomicReference<>();
         Hooked source = new Hooked(service.liveDiagnosisSource());
         source.onClose = () -> {
-            Thread thread = new Thread(() -> started.get().send("Knapp danach"));
-            sender.set(thread);
+            Thread thread = new Thread(() -> {
+                refused.set(started.get().send("Knapp danach"));
+                started.get().running();
+                started.get().cancel();
+            });
             thread.start();
             join(thread, 1_500);
-            blocked.set(thread.isAlive());
+            returned.set(!thread.isAlive());
         };
         started.set(AgentRun.startLive(context, source, model));
-        await(() -> sender.get() != null && !sender.get().isAlive() && !started.get().running() && model.requests.size() == 3, "late message delivered");
-        require(blocked.get() && model.requests.get(2).contains("SPAET 2") && model.requests.get(2).contains("Knapp danach"),
-            "REQ-062.2 a message cannot enter between the last look at the queue and the end of the run");
+        await(() -> returned.get() != null && !started.get().running(), "run ended");
+        SystemClock.sleep(500);
+        require(returned.get(), "REQ-062.2 send and cancel do not wait for the end of the run");
+        require(refused.get() != null && refused.get().contains("erneut senden") && model.requests.size() == 2
+            && "completed".equals(started.get().outcome()) && started.get().steps().stream().noneMatch(step -> step.title.contains("Knapp danach")),
+            "REQ-062.2 a message is not accepted between the decision to end and the end: " + refused.get());
+    }
+
+    // REQ-062.4: the limits start anew with the dispatch of the request that carries a message, also when no reply arrives.
+    private void dispatchedLimits() throws Exception {
+        CountDownLatch reply = new CountDownLatch(1);
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) complete(events, call("vehicle_info", "{}"));
+            else if (attempt == 2) { hold(reply); complete(events, answer("VOR DER NACHFRAGE")); }
+            else throw new AgentAuditSession.ModelFailure("network_error");
+        });
+        AgentRun run = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        await(() -> model.requests.size() == 2, "answer in flight");
+        require(run.send("Geht raus") == null, "queued");
+        SystemClock.sleep(800);
+        reply.countDown();
+        await(() -> !run.running(), "failed follow-up request");
+        List<RecordingDiagnosis.Step> steps = run.steps();
+        RecordingDiagnosis.Step request = steps.stream().filter(step -> step.title.startsWith("Anfrage 1 von") && step.title.contains("network_error"))
+            .findFirst().orElse(null);
+        require("network_error".equals(run.outcome()) && model.requests.size() == 3 && model.deadlines.get(2) > model.deadlines.get(1) + 500
+            && request != null && request.requests == 1 && request.tools == 0,
+            "REQ-062.4 the dispatched request runs under the new limits: " + run.outcome() + " " + model.deadlines);
+        require(steps.stream().anyMatch(step -> step.title.equals("Du: Geht raus · nicht gesendet")), "REQ-062.7 without a reply the text returns");
+    }
+
+    // REQ-062.3: closing an ended source again leaves the next diagnosis on the same connection alone.
+    private void closedOnce() throws Exception {
+        RecordingDiagnosis.LiveSource ended = service.liveDiagnosisSource();
+        ended.begin(SystemClock.elapsedRealtime() + 60_000);
+        ended.close();
+        RecordingDiagnosis.LiveSource next = service.liveDiagnosisSource();
+        next.begin(SystemClock.elapsedRealtime() + 60_000);
+        try {
+            ended.close();
+            JSONObject scan = next.tool("dtc_scan", "{}", (seconds, total) -> { }).local;
+            require("ok".equals(scan.optString("outcome")), "REQ-062.3 a second close does not cancel the next diagnosis: " + scan);
+        } finally { next.close(); }
     }
 
     // REQ-062.7: cancellation and the commit of an answer do not interleave.

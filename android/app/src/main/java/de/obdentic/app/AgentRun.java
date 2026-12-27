@@ -79,15 +79,16 @@ public final class AgentRun implements RecordingDiagnosis.View {
      * further run. Returns null when it is accepted, "" when there is nothing to send, else why it stays in the input line.
      */
     public String send(String text) {
+        if (text.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) return "";
+        if (text.length() > MESSAGE_LIMIT) return "Höchstens " + MESSAGE_LIMIT + " Zeichen · Nachricht kürzen";
+        if (AgentAuditPrivacy.containsSecret(text, ChatGptAccount.get(context).auditSecrets())) // reads storage: before the lock
+            return "Die Nachricht enthält Zugangsdaten · nicht gesendet";
         synchronized (talk) { return admit(text); }
     }
 
     private String admit(String text) {
-        if (text.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) return "";
-        if (text.length() > MESSAGE_LIMIT) return "Höchstens " + MESSAGE_LIMIT + " Zeichen · Nachricht kürzen";
-        if (AgentAuditPrivacy.containsSecret(text, ChatGptAccount.get(context).auditSecrets()))
-            return "Die Nachricht enthält Zugangsdaten · nicht gesendet";
         boolean ended = outcome != null;
+        if (!ended && talk.closing) return "Der Lauf wird gerade abgeschlossen · bitte gleich erneut senden";
         if (ended) {
             if (run.sourceGone()) return (live ? "Die Live-Verbindung dieser Diagnose ist beendet" : "Die Aufnahme ist nicht mehr verfügbar")
                 + " · bitte eine neue Diagnose starten";
@@ -140,6 +141,7 @@ public final class AgentRun implements RecordingDiagnosis.View {
     private void end(String status, String result, JSONArray found) {
         if (outcome != null) return;
         outcome = status; finding = result; evidence = found;
+        talk.closing = false;
         endedAt = SystemClock.elapsedRealtime();
         String returned = "";
         for (Conversation.Message message : talk.undelivered()) {

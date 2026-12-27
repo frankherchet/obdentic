@@ -706,14 +706,14 @@ public final class ObdService extends Service {
             if(active!=0) NativeCore.cancel(active);
         }
 
+        /** Only the owner has anything to end: a second close must not cancel a later diagnosis on the same core. */
         public void close() {
-            stop();
-            if(worker.isShutdown()) return;
             // The session is free at once, so a follow-up can start right away (REQ-062.3). The capture closes on the worker,
             // queued under the lock and therefore before any work of the next diagnosis.
             synchronized(diagnosisLock) {
                 if(diagnosisOwner!=this) return;
-                worker.execute(() -> {
+                stop();
+                if(!worker.isShutdown()) worker.execute(() -> {
                     synchronized(recordLock) {
                         if(diagnosisCapture!=null) {
                             try { diagnosisCapture.close(); } catch(IOException ignored) { }

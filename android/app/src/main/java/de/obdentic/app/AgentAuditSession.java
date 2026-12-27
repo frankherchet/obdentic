@@ -361,7 +361,7 @@ public final class AgentAuditSession {
                             || (seq == 1) != "session_start".equals(type)) return -1;
                     if (!java.util.Arrays.asList("session_start", "session_end", "disclosure", "request_intent", "request_dispatched",
                             "request_end", "response_item", "response_delta", "tool_proposal", "tool_decision",
-                            "tool_intent", "tool_dispatched", "tool_end").contains(type)) return -1;
+                            "tool_intent", "tool_dispatched", "tool_end", "conversation_evidence").contains(type)) return -1;
                     lastMono = mono;
                     if ("request_intent".equals(type) || "tool_intent".equals(type)) {
                         String key = type.startsWith("request") ? "r:" + event.optString("request_id") : "t:" + event.optString("tool_call_id");
