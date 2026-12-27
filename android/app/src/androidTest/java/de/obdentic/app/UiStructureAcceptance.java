@@ -32,7 +32,7 @@ final class UiStructureAcceptance {
         java.io.File file = new java.io.File(inst.getTargetContext().getCacheDir(), "overview-" + System.nanoTime() + ".json");
         try {
             service.vehicles = new VehicleStore(file);
-            service.permissionOverride = false;
+            service.permissionOverride = true;
             service.bluetoothOverride = true;
             until(() -> onMain(inst, () -> modeText(a).equals("LIVE · GETRENNT") && hasText(a, "Kein Fahrzeug gewählt")),
                 "REQ-055.10 disconnected and no vehicle are separate");
@@ -42,6 +42,10 @@ final class UiStructureAcceptance {
             require(onMain(inst, () -> title(a).equals("Aufnahmen")), "REQ-055.10 library opens without an adapter");
             click(inst, a, "Start");
             click(inst, a, "Adapter verbinden");
+            require(onMain(inst, () -> title(a).equals("Adapter")) && !service.pending.isPending("scan")
+                && !"scanning".equals(service.snapshot().optString("phase")) && service.wireEventCount() == wire,
+                "REQ-055.6/.10 Start opens Adapter without searching even with permissions and Bluetooth available");
+            service.permissionOverride = false;
             until(() -> onMain(inst, () -> title(a).equals("Adapter") && hasText(a, "Bluetooth-Berechtigungen fehlen")
                 && button(a, "Adapter suchen") != null), "REQ-055.10 permission explanation and recovery");
             service.permissionOverride = true;
@@ -181,12 +185,12 @@ final class UiStructureAcceptance {
         require(onMain(inst, () -> !hasText(b, "Debug") && !hasText(b, "TX ") && !hasText(b, "RX ") && !hasMonospace(b.getWindow().getDecorView())), "REQ-055.7 Diagnose shows no raw traffic or debug action");
         inst.runOnMainSync(() -> UiNav.closeMoreChecks(b));
 
-        largeTextAndLandscape(inst, service, shot);
+        largeTextAndLandscape(inst, shot);
         click(inst, front(), "Live");
     }
 
     /** Header, tab and actions stay distinguishable with large text and in landscape; nothing in the context bar is cut off. */
-    private static void largeTextAndLandscape(Instrumentation inst, ObdService service, Shot shot) throws Exception {
+    private static void largeTextAndLandscape(Instrumentation inst, Shot shot) throws Exception {
         String scale = shell(inst, "settings get system font_scale").trim();
         try {
             Activity old = front();
@@ -205,24 +209,32 @@ final class UiStructureAcceptance {
             checkHeader(inst, big, "large text");
             require(onMain(inst, () -> ((LinearLayout) UiNav.tagged(big, "context-adapter").getParent()).getOrientation() == LinearLayout.VERTICAL), "REQ-055.8 large text stacks the context bar instead of cutting it");
             shot.shoot(big, "acceptance-largefont.png");
-            click(inst, big, "Live");
+            click(inst, big, "Start");
+            inst.runOnMainSync(() -> big.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
+            try {
+                until(() -> MainActivity.resumed != null && MainActivity.resumed != big, "landscape at large text");
+                Activity wide = front();
+                require(onMain(inst, () -> title(wide).equals("Start")), "REQ-055.1 Start survives landscape rotation");
+                until(() -> onMain(inst, () -> {
+                    Button action = button(wide, "Live-Messwerte");
+                    if (action == null || !complete(action)) return false;
+                    action.requestRectangleOnScreen(new android.graphics.Rect(0, 0, action.getWidth(), action.getHeight()), true);
+                    android.graphics.Rect visible = new android.graphics.Rect();
+                    return action.getGlobalVisibleRect(visible) && visible.height() >= dp(wide, 48);
+                }), "REQ-055.8 Start action can be scrolled into view in landscape with large text");
+                shot.shoot(wide, "acceptance-overview-landscape.png");
+                click(inst, wide, "Live-Messwerte");
+                require(onMain(inst, () -> title(wide).equals("Live")), "REQ-055.9 scrolled action opens Live");
+                click(inst, wide, "Aufnahmen");
+                checkHeader(inst, wide, "landscape");
+            } finally {
+                Activity wide = MainActivity.resumed;
+                if (wide != null) inst.runOnMainSync(() -> wide.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
+            }
         } finally {
             Activity before = MainActivity.resumed;
             shell(inst, "settings put system font_scale " + (scale.isEmpty() || scale.equals("null") ? "1.0" : scale));
             until(() -> MainActivity.resumed != null && MainActivity.resumed != before, "text size restored");
-        }
-        Activity portrait = front();
-        inst.runOnMainSync(() -> portrait.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
-        try {
-            until(() -> MainActivity.resumed != null && MainActivity.resumed != portrait, "landscape");
-            Activity wide = front();
-            click(inst, wide, "Aufnahmen");
-            checkHeader(inst, wide, "landscape");
-            require(onMain(inst, () -> title(wide).equals("Aufnahmen")), "landscape keeps the work area");
-        } finally {
-            Activity wide = MainActivity.resumed;
-            if (wide != null) inst.runOnMainSync(() -> wide.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
-            SystemClock.sleep(1500);
         }
     }
 

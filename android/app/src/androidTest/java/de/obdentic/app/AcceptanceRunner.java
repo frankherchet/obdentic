@@ -61,6 +61,9 @@ public final class AcceptanceRunner extends Instrumentation {
                 passed("Vehicle overview (REQ-055): Start on launch, four tabs, disconnected and connected actions, recovery and no traffic from navigation");
             }
             if (startOnly) {
+                runOnMainSync(service::setDemo);
+                waitFor(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"), "demo initialization");
+                UiStructureAcceptance.run(this, service, this::shoot);
                 result.putString("stream", report.toString() + "\nSTART ACCEPTANCE PASSED\n");
                 RecordingExporter.setAuto(getTargetContext(), userAutoExport); restoreAdapterPrefs(adapterPrefs, userAdapter);
                 finish(Activity.RESULT_OK, result);

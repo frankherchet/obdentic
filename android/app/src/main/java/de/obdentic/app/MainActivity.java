@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
     private final Map<String,ArrayList<Float>> histories=new HashMap<>();
     private final Map<String,String> lastSamples=new HashMap<>();
     private JSONObject state=new JSONObject();
-    private LinearLayout body, nav, contextBar;
+    private LinearLayout workbench, header, scrollContent, body, nav, contextBar;
     private String adapterProblem;
     private ScrollView scroll;
     private TextView pageTitle, status, udsIndicator, udsRemaining;
@@ -132,22 +132,26 @@ public class MainActivity extends Activity {
         launchDemo=saved==null&&"demo".equals(getIntent().getStringExtra("mode"));
         if(launchDemo)screen=Screen.LIVE;
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
-        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(BG);
-        root.setOnApplyWindowInsetsListener((v,insets)->{v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());return insets;});
-        setContentView(root);
+        workbench=new LinearLayout(this);workbench.setOrientation(LinearLayout.VERTICAL);workbench.setBackgroundColor(BG);
+        workbench.setOnApplyWindowInsetsListener((v,insets)->{v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());return insets;});
+        setContentView(workbench);
+        header=new LinearLayout(this);header.setOrientation(LinearLayout.VERTICAL);workbench.addView(header);
         LinearLayout heading=row();heading.setPadding(dp(12),dp(6),dp(16),dp(2));
         back=button("Zurück",this::goBack);back.setVisibility(View.GONE);heading.addView(back,new LinearLayout.LayoutParams(-2,-2));
         pageTitle=text("",20,TEXT);pageTitle.setTypeface(null,Typeface.BOLD);pageTitle.setPadding(dp(8),0,dp(8),0);if(Build.VERSION.SDK_INT>=28)pageTitle.setAccessibilityHeading(true);heading.addView(pageTitle,new LinearLayout.LayoutParams(0,-2,1));
         udsIndicator=text("UDS erweiterte Sitzung aktiv",11,ACCENT);udsIndicator.setGravity(Gravity.CENTER);udsIndicator.setMaxWidth(dp(150));udsIndicator.setPadding(dp(7),dp(6),dp(7),dp(6));udsIndicator.setBackground(surface(0xff203f3a,10));udsIndicator.setVisibility(View.GONE);heading.addView(udsIndicator);
-        root.addView(heading);
+        header.addView(heading);
         // the context bar: connection/mode opens the adapter view, the vehicle name the vehicle list; stacked when the text would not fit side by side
         contextBar=flow();contextBar.setPadding(dp(16),0,dp(16),dp(2));
         modeButton=button("STARTET",()->show(Screen.ADAPTER));modeButton.setTag("context-adapter");modeButton.setTypeface(null,Typeface.BOLD);modeButton.setTextSize(13);
         chip=button("Kein Fahrzeug gewählt",()->show(Screen.FAHRZEUGE));chip.setTag("context-vehicle");
-        root.addView(contextBar);
-        status=text("",13,MUTED);status.setMaxLines(4);status.setEllipsize(android.text.TextUtils.TruncateAt.END);status.setPadding(dp(20),dp(2),dp(20),dp(4));status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);status.setVisibility(View.GONE);root.addView(status);
-        scroll=new ScrollView(this);scroll.setFillViewport(true);body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(16),dp(0),dp(16),dp(20));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        nav=row();nav.setPadding(dp(4),dp(6),dp(4),dp(6));root.addView(nav);buildNav();
+        header.addView(contextBar);
+        status=text("",13,MUTED);status.setMaxLines(4);status.setEllipsize(android.text.TextUtils.TruncateAt.END);status.setPadding(dp(20),dp(2),dp(20),dp(4));status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);status.setVisibility(View.GONE);header.addView(status);
+        scroll=new ScrollView(this);scroll.setFillViewport(true);
+        scrollContent=new LinearLayout(this);scrollContent.setOrientation(LinearLayout.VERTICAL);scroll.addView(scrollContent);
+        body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(16),dp(0),dp(16),dp(20));scrollContent.addView(body);
+        workbench.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        nav=row();nav.setPadding(dp(4),dp(6),dp(4),dp(6));workbench.addView(nav);buildNav();
         // Starting from the visible Activity is allowed. The service promotes itself
         // once a real Bluetooth connection has the required runtime permissions.
         startService(new Intent(this,ObdService.class));
@@ -226,7 +230,8 @@ public class MainActivity extends Activity {
         if(screen==Screen.DIAGNOSE)key+="|"+state.opt("diagnostics")+"|"+state.opt("jobResult")+"|"+state.opt("vehicle")+"|"+state.opt("throughput");
         if(screen==Screen.AUFNAHMEN)key+="|"+shownRecords()+"|"+array("records").length()+"|"+RecordingExporter.folder(this)+"|"+RecordingExporter.auto(this)+"|"+state.optString("replayFile");
         if(screen==Screen.ADAPTER){
-            adapterProblem=service().environmentBlocker();
+            adapterProblem=Build.VERSION.SDK_INT<31&&checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED
+                ? "Standortberechtigung für die Bluetooth-Suche fehlt" : service().environmentBlocker();
             key+="|"+array("devices").toString()+"|"+state.optBoolean("autoConnect")+"|"+state.optBoolean("autoPending")+"|"+state.optString("knownAdapter")+"|"+state.optBoolean("autoDtc",true)+"|"+adapterProblem;
         }
         if(screen==Screen.ADAPTER||screen==Screen.KONTO)key+="|"+ChatGptAccount.get(this).snapshot().version;
@@ -256,6 +261,11 @@ public class MainActivity extends Activity {
     private boolean udsCandidatesExpected(){if(state.optInt("udsCandidates",0)>0)return true;JSONArray candidates=state.optJSONArray("udsCandidates");if(candidates!=null&&candidates.length()>0)return true;for(int i=0;i<array("signals").length();i++){JSONObject signal=array("signals").optJSONObject(i);if(signal==null)continue;String protocol=signalField(signal,"protocol").toLowerCase(java.util.Locale.ROOT),session=signalField(signal,"session_requirement").toLowerCase(java.util.Locale.ROOT);if(protocol.equals("uds")||signal.optBoolean("session_required")||session.contains("extended")||session.contains("required"))return true;}return false;}
     private void buildNav(){
         boolean overview=screen==Screen.START;
+        LinearLayout container=overview?scrollContent:workbench;
+        if(header.getParent()!=container){
+            ((LinearLayout)header.getParent()).removeView(header);
+            container.addView(header,0,new LinearLayout.LayoutParams(-1,-2));
+        }
         contextBar.removeAllViews();
         contextBar.setOrientation(overview||narrow()?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
         chip.setTextSize(overview?22:13);
@@ -1116,7 +1126,7 @@ public class MainActivity extends Activity {
         LinearLayout c=card();note(c,"ADAPTER SUCHEN",ACCENT);
         if(adapterProblem!=null)note(c,adapterProblem,TEXT);
         if(ObdService.BLUETOOTH_OFF.equals(adapterProblem))
-            addButton(c,"Bluetooth-Einstellungen",()->startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)));
+            addButton(c,"Bluetooth-Einstellungen",()->act(()->startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS))));
         primary(actionButton(c,SCAN,"","Adapter suchen",true,this::requestScan));
         if(state.optBoolean("autoPending")||service().pending.isPending(AUTO_STOP.key))actionButton(c,AUTO_STOP,"","Automatische Verbindung stoppen",true,()->perform(AUTO_STOP,"",()->service().stopAutoConnect()));
         if(!state.optString("phase").equals("idle")||service().pending.isPending(DISCONNECT.key))actionButton(c,DISCONNECT,"","Verbindung trennen",true,()->perform(DISCONNECT,"",()->service().disconnect()));
