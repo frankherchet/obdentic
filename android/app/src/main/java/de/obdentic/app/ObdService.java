@@ -709,20 +709,20 @@ public final class ObdService extends Service {
         public void close() {
             stop();
             if(worker.isShutdown()) return;
-            synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
-            Future<?> released=worker.submit(() -> {
-                synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
-                synchronized(recordLock) {
-                    if(diagnosisCapture!=null) {
-                        try { diagnosisCapture.close(); } catch(IOException ignored) { }
-                        diagnosisCapture=null; diagnosisCaptureRef=null;
+            // The session is free at once, so a follow-up can start right away (REQ-062.3). The capture closes on the worker,
+            // queued under the lock and therefore before any work of the next diagnosis.
+            synchronized(diagnosisLock) {
+                if(diagnosisOwner!=this) return;
+                worker.execute(() -> {
+                    synchronized(recordLock) {
+                        if(diagnosisCapture!=null) {
+                            try { diagnosisCapture.close(); } catch(IOException ignored) { }
+                            diagnosisCapture=null; diagnosisCaptureRef=null;
+                        }
                     }
-                }
-                synchronized(diagnosisLock) { if(diagnosisOwner==this) diagnosisOwner=null; }
-            });
-            // The run is over only once the session is free again, so a follow-up can start at once (REQ-062.3).
-            try { released.get(10,TimeUnit.SECONDS); }
-            catch(InterruptedException | ExecutionException | TimeoutException ignored) { }
+                });
+                diagnosisOwner=null;
+            }
         }
     }
 

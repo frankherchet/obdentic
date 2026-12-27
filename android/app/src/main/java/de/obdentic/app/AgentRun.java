@@ -78,8 +78,12 @@ public final class AgentRun implements RecordingDiagnosis.View {
      * A follow-up message of the conversation (REQ-062): it waits for the next request of the running run, or starts a
      * further run. Returns null when it is accepted, "" when there is nothing to send, else why it stays in the input line.
      */
-    public synchronized String send(String text) {
-        if (text.trim().isEmpty()) return "";
+    public String send(String text) {
+        synchronized (talk) { return admit(text); }
+    }
+
+    private String admit(String text) {
+        if (text.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) return "";
         if (text.length() > MESSAGE_LIMIT) return "Höchstens " + MESSAGE_LIMIT + " Zeichen · Nachricht kürzen";
         if (AgentAuditPrivacy.containsSecret(text, ChatGptAccount.get(context).auditSecrets()))
             return "Die Nachricht enthält Zugangsdaten · nicht gesendet";
@@ -98,16 +102,16 @@ public final class AgentRun implements RecordingDiagnosis.View {
     public boolean live() { return live; }
     public String source() { return source; }
     public long startedAt() { return startedAt; }
-    public synchronized boolean running() { return outcome == null; }
+    public boolean running() { synchronized (talk) { return outcome == null; } }
     /** Counts the runs of the conversation, from 1. */
-    synchronized int number() { return number; }
-    public synchronized String outcome() { return outcome; }
-    public synchronized String finding() { return finding; }
-    public synchronized JSONArray evidence() { return evidence; }
-    public synchronized List<RecordingDiagnosis.Step> steps() { return new ArrayList<>(steps.values()); }
+    int number() { synchronized (talk) { return number; } }
+    public String outcome() { synchronized (talk) { return outcome; } }
+    public String finding() { synchronized (talk) { return finding; } }
+    public JSONArray evidence() { synchronized (talk) { return evidence; } }
+    public List<RecordingDiagnosis.Step> steps() { synchronized (talk) { return new ArrayList<>(steps.values()); } }
     /** Model requests and tool proposals counted against the current limits (REQ-058.4, REQ-062.4). */
-    synchronized int requests() { return requests; }
-    synchronized int tools() { return tools; }
+    int requests() { synchronized (talk) { return requests; } }
+    int tools() { synchronized (talk) { return tools; } }
     /** When the run's own deadline ends (elapsedRealtime), or 0 before it runs (recording: until the first request). */
     public long deadlineAt() { return deadlineAt; }
     /** Seconds the run has taken so far, frozen at its end. */
@@ -115,36 +119,35 @@ public final class AgentRun implements RecordingDiagnosis.View {
     public void cancel() { run.cancel(); }
 
     /** The window leaves: what was typed stays with the conversation. */
-    synchronized void keepDraft(String typed) { draft = join(draft, typed); }
+    void keepDraft(String typed) { synchronized (talk) { draft = join(draft, typed); } }
     /** The window takes over the input line, including returned messages. */
-    synchronized String takeDraft() { String taken = draft; draft = ""; return taken; }
+    String takeDraft() { synchronized (talk) { String taken = draft; draft = ""; return taken; } }
 
     /** Attach a window; it first draws {@link #steps()} and then receives every later change on the main thread. */
-    public synchronized void attach(Listener window) { listener = window; }
-    public synchronized void detach(Listener window) { if (listener == window) listener = null; }
+    public void attach(Listener window) { synchronized (talk) { listener = window; } }
+    public void detach(Listener window) { synchronized (talk) { if (listener == window) listener = null; } }
 
     @Override public void step(RecordingDiagnosis.Step step) {
-        synchronized (this) { requests = step.requests; tools = step.tools; }
+        synchronized (talk) { requests = step.requests; tools = step.tools; }
         if (step.remainingMs >= 0) deadlineAt = SystemClock.elapsedRealtime() + step.remainingMs;
         show(step);
     }
 
-    @Override public synchronized void finished(String status, String result, JSONArray found) {
+    @Override public void finished(String status, String result, JSONArray found) {
+        synchronized (talk) { end(status, result, found); }
+    }
+
+    private void end(String status, String result, JSONArray found) {
         if (outcome != null) return;
         outcome = status; finding = result; evidence = found;
         endedAt = SystemClock.elapsedRealtime();
-        if ("completed".equals(status) && talk.waiting()) { // sent while the answer was being closed
-            keepAnswer();
-            followUp();
-            return;
-        }
         String returned = "";
         for (Conversation.Message message : talk.undelivered()) {
             returned = join(returned, message.text);
             show(line(message, "Du: " + message.text + " · nicht gesendet", RecordingDiagnosis.Step.FAILED));
         }
         draft = join(returned, draft);
-        main.post(() -> { Listener window; synchronized (this) { window = listener; } if (window != null) window.finished(); });
+        main.post(() -> { Listener window; synchronized (talk) { window = listener; } if (window != null) window.finished(); });
     }
 
     private void followUp() {
@@ -166,9 +169,9 @@ public final class AgentRun implements RecordingDiagnosis.View {
         return new RecordingDiagnosis.Step(message.id, message.at, -1, title, "", state, false, requests, tools, -1);
     }
 
-    private synchronized void show(RecordingDiagnosis.Step step) {
-        steps.put(step.id, step);
-        main.post(() -> { Listener window; synchronized (this) { window = listener; } if (window != null) window.step(step); });
+    private void show(RecordingDiagnosis.Step step) {
+        synchronized (talk) { steps.put(step.id, step); }
+        main.post(() -> { Listener window; synchronized (talk) { window = listener; } if (window != null) window.step(step); });
     }
 
     private static String join(String first, String second) {
@@ -176,7 +179,11 @@ public final class AgentRun implements RecordingDiagnosis.View {
     }
 
     /** The finding of the last run and its evidence, as the window shows them; empty without either. */
-    synchronized String report() {
+    String report() {
+        synchronized (talk) { return describe(); }
+    }
+
+    private String describe() {
         StringBuilder report = new StringBuilder();
         if (!finding.isEmpty()) report.append("KI-Einschätzung · keine Messung\n").append(finding);
         if (evidence.length() > 0) report.append(report.length() == 0 ? "" : "\n\n").append(live ? "Belege in lokalen Aufnahmen" : "Belege in dieser Aufnahme");

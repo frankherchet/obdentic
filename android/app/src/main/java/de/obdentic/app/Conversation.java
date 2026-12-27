@@ -11,6 +11,9 @@ import org.json.JSONObject;
 /**
  * #419: what the runs of one diagnosis share (REQ-062.3): the closed history, the facts with their evidence numbers and the
  * follow-up messages that are not delivered yet. It lives until the next one-tap start or the end of the process.
+ *
+ * <p>Its monitor is the one lock of the conversation: a run decides to end, stores its answer and reports the outcome while
+ * holding it, so neither a new message nor a cancellation can fall between those steps. {@link AgentRun} uses the same one.
  */
 final class Conversation {
     static final class Message {

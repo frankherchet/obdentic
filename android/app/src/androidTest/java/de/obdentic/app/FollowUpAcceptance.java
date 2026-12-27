@@ -61,6 +61,7 @@ final class FollowUpAcceptance {
         FollowUpAcceptance check = new FollowUpAcceptance(inst, service, sessions);
         check.noMicrophone();
         check.live(link);
+        check.boundaries();
         check.recording();
     }
 
@@ -73,12 +74,12 @@ final class FollowUpAcceptance {
     private void live(SharedFixtureLink link) throws Exception {
         CountDownLatch second = new CountDownLatch(1), fourth = new CountDownLatch(1);
         Model model = new Model((request, attempt, events) -> {
-            if (attempt == 1) complete(events, call("signal_list", "{}"), call("dtc_scan", "{}"));
+            if (attempt == 1) complete(events, call("signal_list", "{}").put("call_id", "list-1"), call("dtc_scan", "{}").put("call_id", "dtc-1"));
             else if (attempt == 2) {
                 hold(second);
                 complete(events, call("signal_record", new JSONObject().put("signals", new JSONArray().put(signalId(request, "engine.maf")))
-                    .put("seconds", 10).toString()));
-            } else if (attempt == 3) complete(events, call("dtc_scan", "{}"));
+                    .put("seconds", 10).toString()).put("call_id", "record-1"));
+            } else if (attempt == 3) complete(events, call("dtc_scan", "{}").put("call_id", "dtc-2"));
             else if (attempt == 4) { hold(fourth); complete(events, answer("ERSTE ANTWORT")); }
             else complete(events, answer("ZWEITE ANTWORT"));
         });
@@ -104,15 +105,23 @@ final class FollowUpAcceptance {
             "REQ-062.4 a waiting message changes no limit");
         await(() -> model.requests.size() == 3, "request after the recording");
         JSONArray third = input(model, 2);
-        same(shape(third), "user:Prüfe mein Auto", "function_call:signal_list", "function_call_output", "function_call:dtc_scan", "function_call_output",
-            "function_call:signal_record", "function_call_output", "user:  Erste Nachfrage: Läuft er heiß?  ", "user:Zweite Nachfrage", "facts");
-        require(run.deadlineAt() > before + 5_000, "REQ-062.4 the delivered message starts the 30 minutes anew");
+        String maf = signalId(new JSONObject(model.requests.get(1)), "engine.maf");
+        same(shape(third), "user:Prüfe mein Auto",
+            "function_call:list-1:live:signal_list:{}", "function_call_output:list-1:signal_list:signals",
+            "function_call:dtc-1:live:dtc_scan:{}", "function_call_output:dtc-1:dtc_scan:" + DTC_FACTS,
+            "function_call:record-1:live:signal_record:{\"signals\":[\"" + maf + "\"],\"seconds\":10}",
+            "function_call_output:record-1:signal_record:signal_record engine.maf mean=10",
+            "user:  Erste Nachfrage: Läuft er heiß?  ", "user:Zweite Nachfrage", "facts");
+        JSONArray second_ = input(model, 1);
+        for (int i = 0; i < second_.length() - 1; i++)
+            require(second_.get(i).toString().equals(third.get(i).toString()), "REQ-062.5 earlier calls and results are carried unchanged");
         require(titles(run, "Anfrage 1 von 50") == 2 && titles(run, "Du:   Erste Nachfrage") == 1 && titles(run, "Du (wartet)") == 0,
             "REQ-062.4, REQ-050.3 the request limit starts anew and the messages are lines of the activity list");
 
         // REQ-062.4: the one DTC scan of the live budget is available again; REQ-062.2: a final answer in flight is shown,
         // then the waiting message follows in the same run.
         await(() -> model.requests.size() == 4, "fourth request in flight");
+        require(run.deadlineAt() > before + 5_000, "REQ-062.4 the delivered message starts the 30 minutes anew");
         JSONObject scanned = lastOutput(input(model, 3));
         require(!scanned.toString().contains("budget"), "REQ-062.4, REQ-041.6 the delivered message renews the live budget: " + scanned);
         require(shows("Anfragen 2/50 · Werkzeuge 1/100"), "REQ-062.4 the window shows the new values");
@@ -150,6 +159,13 @@ final class FollowUpAcceptance {
         List<JSONArray> followUp = sessions.containing("VIERTE-MARKE");
         require(followUp.size() == 1 && count(followUp.get(0), "request_intent") == 1 && !followUp.get(0).toString().contains("\"tool_intent\""),
             "REQ-062.3 the follow-up run has its own audit session");
+        java.util.Set<String> cited = new java.util.HashSet<>(), captured = new java.util.HashSet<>();
+        for (int i = 0; i < run.evidence().length(); i++) captured.add(run.evidence().getJSONObject(i).getJSONObject("capture").toString());
+        for (int i = 0; i < followUp.get(0).length(); i++) {
+            JSONObject data = followUp.get(0).getJSONObject(i).getJSONObject("data");
+            if (data.has("evidence_ref")) cited.add(data.getJSONObject("evidence_ref").toString());
+        }
+        require(!captured.isEmpty() && cited.equals(captured), "REQ-062.3, REQ-045 the follow-up audit resolves the evidence it cites: " + cited);
         await(() -> shows("ZWEITE ANTWORT") && shows("DRITTE ANTWORT") && shows("Anfragen 1/50 · Werkzeuge 0/100"),
             "REQ-062.3/.4 earlier and new answer are shown with fresh limits");
 
@@ -162,13 +178,169 @@ final class FollowUpAcceptance {
         close();
     }
 
+    private static final String DTC_FACTS = "dtc stored P0401,dtc_status pending no_codes";
+
+    // ------------------------------------------------------------------------------------------------ edges of a run
+
+    private void boundaries() throws Exception {
+        SharedFixtureLink link = new SharedFixtureLink(inst.getContext(), service, true);
+        service.disconnect();
+        await(() -> "disconnected".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"), "disconnected");
+        service.connector = ignored -> link;
+        service.connect("AA:BB:CC:00:00:28");
+        await(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy")
+            && service.liveDiagnosisSource().gate() == null, "session for the boundary checks");
+        lateMessage();
+        cancelWhileAnswering();
+        undeliveredChangesNoLimit();
+        malformedAndRefused();
+    }
+
+    // REQ-062.2: no message is taken into a run that has already decided to end.
+    private void lateMessage() throws Exception {
+        Model model = new Model((request, attempt, events) -> complete(events, attempt == 1 ? call("vehicle_info", "{}") : answer("SPAET " + attempt)));
+        AtomicReference<AgentRun> started = new AtomicReference<>();
+        AtomicReference<Thread> sender = new AtomicReference<>();
+        AtomicReference<Boolean> blocked = new AtomicReference<>();
+        Hooked source = new Hooked(service.liveDiagnosisSource());
+        source.onClose = () -> {
+            Thread thread = new Thread(() -> started.get().send("Knapp danach"));
+            sender.set(thread);
+            thread.start();
+            join(thread, 1_500);
+            blocked.set(thread.isAlive());
+        };
+        started.set(AgentRun.startLive(context, source, model));
+        await(() -> sender.get() != null && !sender.get().isAlive() && !started.get().running() && model.requests.size() == 3, "late message delivered");
+        require(blocked.get() && model.requests.get(2).contains("SPAET 2") && model.requests.get(2).contains("Knapp danach"),
+            "REQ-062.2 a message cannot enter between the last look at the queue and the end of the run");
+    }
+
+    // REQ-062.7: cancellation and the commit of an answer do not interleave.
+    private void cancelWhileAnswering() throws Exception {
+        AtomicReference<AgentRun> started = new AtomicReference<>();
+        AtomicReference<Boolean> interleaved = new AtomicReference<>();
+        Hooked source = new Hooked(service.liveDiagnosisSource());
+        CountDownLatch reply = new CountDownLatch(1);
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) complete(events, call("vehicle_info", "{}"));
+            else if (attempt == 2) {
+                hold(reply);
+                complete(events, answer("WAEHREND ABBRUCH"));
+                // the next checks of the diagnosis itself: one for the reply item, then the one right before the answer is stored
+                source.beforeCommit = () -> {
+                    Thread thread = new Thread(() -> started.get().cancel());
+                    thread.start();
+                    join(thread, 1_500);
+                    interleaved.set(!thread.isAlive());
+                };
+            } else complete(events, answer("DANACH"));
+        });
+        started.set(AgentRun.startLive(context, source, model));
+        AgentRun run = started.get();
+        await(() -> model.requests.size() == 2, "answer in flight");
+        require(run.send("Wartet noch") == null, "queued");
+        reply.countDown();
+        await(() -> interleaved.get() != null && !run.running(), "run ended");
+        require(!interleaved.get(), "REQ-062.7 cancellation waits until the shown answer is stored");
+        SystemClock.sleep(300);
+    }
+
+    // REQ-062.4: a message whose request is never sent starts no limit anew.
+    private void undeliveredChangesNoLimit() throws Exception {
+        CountDownLatch reply = new CountDownLatch(1);
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) complete(events, call("signal_list", "{}"));
+            else { hold(reply); complete(events, answer("€".repeat(44_000))); }
+        });
+        AgentRun run = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        await(() -> model.requests.size() == 2, "answer in flight");
+        long deadline = run.deadlineAt();
+        require(run.send("Passt nicht mehr") == null, "queued");
+        SystemClock.sleep(800); // a renewed deadline would now differ
+        reply.countDown();
+        await(() -> !run.running(), "full");
+        List<RecordingDiagnosis.Step> steps = run.steps();
+        require("size_limit".equals(run.outcome()) && model.requests.size() == 2 && Math.abs(run.deadlineAt() - deadline) < 500
+            && steps.stream().allMatch(step -> step.requests <= 2) && steps.get(steps.size() - 1).tools == 1,
+            "REQ-062.4 an unsent message changes no limit: " + run.outcome());
+    }
+
+    // REQ-050.14, REQ-062.5: coerced answer fields and refused calls never enter a later request.
+    private void malformedAndRefused() throws Exception {
+        for (String field : new String[]{"findings", "uncertainty", "missing_evidence"}) {
+            Model model = new Model((request, attempt, events) -> {
+                if (attempt == 1) complete(events, call("vehicle_info", "{}"));
+                else if (attempt == 2) complete(events, message(new JSONObject().put("findings", "F").put("uncertainty", "U").put("missing_evidence", "M")
+                    .put("evidence", new JSONArray()).put(field, new JSONObject().put("x", "FELD-MARKE")).toString()));
+                else complete(events, answer("GUT"));
+            });
+            AgentRun run = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+            await(() -> !run.running(), "malformed answer");
+            require("incomplete".equals(run.outcome()) && run.finding().isEmpty(), "REQ-050.14 " + field + " must be text: " + run.outcome());
+            require(run.send("Nochmal") == null, "follow-up");
+            await(() -> !run.running() && model.requests.size() == 3, "follow-up after malformed answer");
+            require(!model.requests.get(2).contains("FELD-MARKE"), "REQ-050.14 a malformed " + field + " is never carried");
+        }
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) complete(events, call("signal_list", "{}"));
+            else if (attempt == 2) complete(events, call("signal_read", "{\"signal\":\"signal999999\"}"));
+            else complete(events, answer("OHNE " + attempt));
+        });
+        AgentRun run = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        await(() -> !run.running(), "refused call run");
+        require(run.send("Weiter") == null, "follow-up");
+        await(() -> !run.running() && model.requests.size() == 4, "follow-up after refusal");
+        for (int i = 2; i < 4; i++)
+            require(!model.requests.get(i).contains("signal999999") && model.requests.get(i).contains("unknown_signal"),
+                "REQ-062.5 a refused call is not replayed, its typed outcome stays");
+    }
+
+    /** The real live source with one-time hooks at the edges of a run. */
+    private static final class Hooked implements RecordingDiagnosis.LiveSource {
+        private final RecordingDiagnosis.LiveSource real;
+        volatile Runnable onClose, beforeCommit;
+        private int ownChecks;
+        Hooked(RecordingDiagnosis.LiveSource real) { this.real = real; }
+        @Override public String gate() {
+            Runnable hook = beforeCommit;
+            if (hook != null && "recording-diagnosis".equals(Thread.currentThread().getName())) {
+                StackTraceElement[] stack = new Throwable().getStackTrace();
+                for (int i = 1; i + 1 < stack.length; i++)
+                    if ("check".equals(stack[i].getMethodName())) {
+                        if ("diagnose".equals(stack[i + 1].getMethodName()) && ++ownChecks == 2) { beforeCommit = null; hook.run(); }
+                        break;
+                    }
+            }
+            return real.gate();
+        }
+        @Override public JSONObject begin(long deadlineMs) throws Exception { return real.begin(deadlineMs); }
+        @Override public AgentAuditSession.ToolResult tool(String name, String args, RecordingDiagnosis.RecordProgress progress) throws Exception {
+            return real.tool(name, args, progress);
+        }
+        @Override public void renew(long deadlineMs) throws Exception { real.renew(deadlineMs); }
+        @Override public RecordingDiagnosis.LiveSource followUp() { return real.followUp(); }
+        @Override public void stop() { real.stop(); }
+        @Override public void close() {
+            Runnable hook = onClose;
+            onClose = null;
+            if (hook != null) hook.run();
+            real.close();
+        }
+    }
+
+    private static void join(Thread thread, long millis) {
+        try { thread.join(millis); }
+        catch (InterruptedException e) { throw new AssertionError(e); }
+    }
+
     // REQ-062.6
     private void emptyMessage(AgentRun run, Model model) throws Exception {
         int requests = model.requests.size();
         long deadline = run.deadlineAt();
         int lines = run.steps().size();
         type("   ");
-        require("".equals(run.send("\t \n")) && "".equals(run.send("")) && !run.running() && model.requests.size() == requests
+        require("".equals(run.send("\t \n")) && "".equals(run.send("")) && "".equals(run.send("\u2003\u00a0\u3000")) && !run.running() && model.requests.size() == requests
             && run.deadlineAt() == deadline && run.steps().size() == lines, "REQ-062.6 an empty message starts nothing and changes no limit");
         onMain(() -> input().setText(""));
     }
@@ -320,6 +492,9 @@ final class FollowUpAcceptance {
                 .put(second.get(3));
             require(second.length() == 4 && expected.toString().equals(input(model, 2).toString()),
                 "REQ-062.5, REQ-050.13, REQ-050.15 task, call, result, answer, message, facts: " + input(model, 2));
+            List<JSONArray> cited = sessions.containing("Und die Ursache?");
+            require(cited.stream().anyMatch(rows -> rows.toString().contains("source_sha256") && rows.toString().contains("event_line")),
+                "REQ-062.3, REQ-045 a recording follow-up's audit maps its evidence numbers to the recording");
             type("Belege bitte");
             await(() -> !run.running() && model.requests.size() == 4, "second recording follow-up");
             JSONArray fourth = new JSONArray();
@@ -453,16 +628,32 @@ final class FollowUpAcceptance {
         return new JSONObject(model.requests.get(index)).getJSONArray("input");
     }
 
-    /** One entry per input item: role and content of messages (the facts by name), type and tool of calls and results. */
+    /** One entry per input item: role and content of messages (the facts by name), each call and its result with their ids and values. */
     private static List<String> shape(JSONArray input) throws Exception {
         List<String> shape = new ArrayList<>();
         for (int i = 0; i < input.length(); i++) {
             JSONObject item = input.getJSONObject(i);
             String role = item.optString("role"), type = item.optString("type");
-            if (role.isEmpty()) shape.add("function_call".equals(type) ? type + ":" + item.getString("name") : type);
+            if ("function_call".equals(type))
+                shape.add(type + ":" + item.getString("call_id") + ":" + item.getString("namespace") + ":" + item.getString("name") + ":" + item.getString("arguments"));
+            else if ("function_call_output".equals(type))
+                shape.add(type + ":" + item.getString("call_id") + ":" + result(new JSONObject(item.getString("output"))));
             else shape.add("user".equals(role) && item.getString("content").startsWith("{") ? "facts" : role + ":" + item.getString("content"));
         }
         return shape;
+    }
+
+    private static String result(JSONObject output) throws Exception {
+        StringBuilder values = new StringBuilder(output.getString("tool")).append(':');
+        if (output.has("signals")) values.append("signals");
+        JSONArray facts = output.getJSONArray("facts");
+        for (int i = 0; i < facts.length(); i++) {
+            JSONObject fact = facts.getJSONObject(i);
+            values.append(i == 0 ? "" : ",").append(fact.getString("kind"));
+            for (String key : new String[]{"semantic", "category", "status", "code"}) if (fact.has(key)) values.append(' ').append(fact.getString(key));
+            if (fact.has("mean")) values.append(" mean=").append(fact.getInt("mean"));
+        }
+        return values.toString();
     }
 
     private static void same(List<String> actual, String... expected) {
