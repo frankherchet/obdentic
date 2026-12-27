@@ -38,7 +38,7 @@ Single-context layout: `CONTEXT.md` and `docs/adr/`. See `docs/agents/domain.md`
   obsolete Cargo 1.61; run Rust commands with
   `rtk env PATH=/Users/frankherchet/.cargo/bin:/opt/local/bin:/usr/bin:/bin cargo +1.98.0 ...`.
 - Before handoff, run the smallest relevant checks; for the current codebase this includes `cargo test`, `cargo clippy --all-targets -- -D warnings`, and Swift compilation when the BLE probe changes.
-- A meaningful feature or bug-fix task is complete only after its relevant checks pass, its intended changes are committed to a feature branch, its pull request is merged into `main`, the merge is visible on `origin/main`, and a release containing the changes has been built successfully.
+- A meaningful feature or bug-fix task is complete only after its relevant checks pass, its intended changes are committed to a feature branch, its pull request is merged into `main`, and the merge is visible on `origin/main`. Releases are bundled, not built per task; see "Bundled releases" under Merging.
 
 ## Harness-specific configuration
 
@@ -105,14 +105,14 @@ Build the test APK and run relevant simulated phone acceptance for affected Andr
 - Command: `gh pr merge <n> --squash --delete-branch`
 - Protected paths: `.github/`, `AGENTS.md`, `CLAUDE.md`. In autopilot and headless the agent merges them only if a human pre-approved these exact paths and new packages for the issue; else it parks.
 - Skipped CI checks: none. Only a check listed here with the condition for a correct skip may be accepted as skipped; `xp-ship` verifies the condition against the PR's diff and CI.
-- **Release after features and fixes:** after completing one or more features or bug fixes, always build a new release at the end of the work, even when several changes are bundled into one release. Use the release process in `docs/android.md` after the changes are merged into `main` and CI is green; wait for the release workflow to succeed. A debug build, a merged PR, or a planned release does not satisfy this rule. If the release cannot be built, report the failure and leave the work incomplete.
+- **Bundled releases:** never build a release per feature or fix. First work through everything open in the scope the user gave (an epic, a milestone, a list of issues; without a named scope, all open issues), then build one release containing all merged features and fixes. Issues that are parked or wait for hardware acceptance do not hold the release back; name them in the report. Use the release process in `docs/android.md` once everything is merged into `main` and CI is green, and wait for the release workflow to succeed. A debug build, a merged PR, or a planned release does not satisfy this rule. If the release cannot be built, report the failure and leave the scope incomplete. Without a merged feature or fix since the last release, build none.
 
 ### Human gates
 Only a human decides to:
 - answer what the agent cannot settle and must not guess
 - with kickoff policy `approve`: approve a kickoff (epic → `status:ready`), agent-written criteria (`draft` → `accepted`) and ADRs, close a milestone. With `questions` the agent does this once nothing is open
 - set a requirement to `obsolete`
-- tag a release, except the release required by "Release after features and fixes" under Merging, which has standing approval
+- tag a release, except the one required by "Bundled releases" under Merging, which has standing approval
 - confirm vehicle availability before live hardware tests; confirmation covers the agreed bounded test session, not every individual read
 - decide on new mutating vehicle capabilities; ordinary read-only extensions follow the normal agent workflow
 
