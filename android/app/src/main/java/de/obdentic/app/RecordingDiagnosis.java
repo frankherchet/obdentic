@@ -74,8 +74,10 @@ public final class RecordingDiagnosis {
         JSONObject begin(long deadlineMs) throws Exception;
         /** @param progress seconds a signal recording has run so far, called on the calling thread (REQ-061.4) */
         AgentAuditSession.ToolResult tool(String name, String args, RecordProgress progress) throws Exception;
-        /** REQ-062.4: the live budget and the time limit start anew. */
-        void renew(long deadlineMs) throws Exception;
+        /** REQ-062.4: a new time limit, effective at once. */
+        void extend(long deadlineMs);
+        /** REQ-062.4: the live budget starts anew. */
+        void renew() throws Exception;
         /** A source for a further run of the same conversation, pinned to the same session (REQ-062.8). */
         LiveSource followUp();
         void stop();
@@ -165,11 +167,12 @@ public final class RecordingDiagnosis {
         return true;
     }
 
-    public void cancel() { stop("cancelled"); }
+    /** False when the run has already decided its end, which then stays as it is. */
+    public boolean cancel() { return stop("cancelled"); }
 
-    private void stop(String status) {
+    private boolean stop(String status) {
         synchronized (talk) { // decides against a run's own end, and reports before anything else touches the conversation
-            if (!stop.compareAndSet(null, status)) return;
+            if (!stop.compareAndSet(null, status)) return !"finished".equals(stop.get());
             if (live != null) {
                 live.stop(); // a flag and the core's cancel handle, no I/O
                 if (notified.compareAndSet(false, true)) view.finished(status, "", new JSONArray());
@@ -181,6 +184,7 @@ public final class RecordingDiagnosis {
                 running.interrupt();
         }
         model.cancel();
+        return true;
     }
 
     private void check() {
@@ -417,8 +421,9 @@ public final class RecordingDiagnosis {
                             if (live != null && !liveRequestStillCurrent(approvedRequest, approvedHasFacts))
                                 throw failure("evidence_changed");
                         }, !renews ? sent : () -> {
+                            startAnew(requestStep, requestTitle, pretty(request)); // before anything that can block
                             sent.run();
-                            renew(until);
+                            renewBudget();
                         }, event -> {
                             try {
                                 String type = event.optString("type");
@@ -606,16 +611,22 @@ public final class RecordingDiagnosis {
         }
     }
 
-    /** REQ-062.4: time limit, live budget and the counters shown start anew; on the diagnosis thread, at dispatch. */
-    private void renew(long until) {
-        if (live != null) {
-            try { live.renew(until); }
-            catch (AgentAuditSession.ModelFailure e) { throw e; }
-            catch (Exception e) { throw failure("capture_unavailable"); }
-        }
+    /** REQ-062.4: at the dispatch of a follow-up request the time limit and the counters start anew and are shown. */
+    private void startAnew(int requestStep, String title, String detail) {
+        long until = SystemClock.elapsedRealtime() + timeMs;
         limitTime(until);
+        if (live != null) live.extend(until);
         usedRequests = 1;
         usedTools = 0;
+        emit(requestStep, Step.RUNNING, title, detail, true);
+    }
+
+    /** REQ-062.4: the live budget of the core starts anew too. */
+    private void renewBudget() {
+        if (live == null) return;
+        try { live.renew(); }
+        catch (AgentAuditSession.ModelFailure e) { throw e; }
+        catch (Exception e) { throw failure("capture_unavailable"); }
     }
 
     /** The waiting line of a message becomes a sent one; {@link AgentRun} marks it again when no reply arrives. */

@@ -203,59 +203,159 @@ final class FollowUpAcceptance {
             && service.liveDiagnosisSource().gate() == null, "session for the boundary checks");
         closedOnce();
         lateMessage();
+        lateUndeliverable();
+        lateCancel();
+        cancelledThenStart();
         dispatchedLimits();
         cancelWhileAnswering();
         undeliveredChangesNoLimit();
         malformedAndRefused();
     }
 
-    // REQ-062.2: once a run has decided to end it takes no message, and ending it does not hold up the window.
+    // REQ-062.2: a message sent while the run writes its end is accepted at once and goes into a further run.
     private void lateMessage() throws Exception {
         Model model = new Model((request, attempt, events) -> complete(events, attempt == 1 ? call("vehicle_info", "{}") : answer("SPAET " + attempt)));
-        AtomicReference<AgentRun> started = new AtomicReference<>();
-        AtomicReference<String> refused = new AtomicReference<>();
-        AtomicReference<Boolean> returned = new AtomicReference<>();
-        Hooked source = new Hooked(service.liveDiagnosisSource());
-        source.onClose = () -> {
-            Thread thread = new Thread(() -> {
-                refused.set(started.get().send("Knapp danach"));
-                started.get().running();
-                started.get().cancel();
-            });
-            thread.start();
-            join(thread, 1_500);
-            returned.set(!thread.isAlive());
-        };
-        started.set(AgentRun.startLive(context, source, model));
-        await(() -> returned.get() != null && !started.get().running(), "run ended");
-        SystemClock.sleep(500);
-        require(returned.get(), "REQ-062.2 send and cancel do not wait for the end of the run");
-        require(refused.get() != null && refused.get().contains("erneut senden") && model.requests.size() == 2
-            && "completed".equals(started.get().outcome()) && started.get().steps().stream().noneMatch(step -> step.title.contains("Knapp danach")),
-            "REQ-062.2 a message is not accepted between the decision to end and the end: " + refused.get());
+        Ending ending = new Ending(model, (run, out) -> {
+            out.set(run.send("Knapp danach"));
+            require(AgentRun.startLive(context, service.liveDiagnosisSource(), model) == run, "REQ-059.3 a start while the run ends opens it");
+        });
+        AgentRun run = ending.run;
+        await(() -> !run.running() && model.requests.size() == 3, "further run after the end");
+        require(ending.returnedAtOnce() && ending.result.get() == null && "completed".equals(run.outcome()), "REQ-062.2 accepted without waiting: " + ending.result.get());
+        JSONArray input = input(model, 2);
+        require(shape(input).subList(input.length() - 3, input.length()).equals(java.util.Arrays.asList("assistant:" + finding("SPAET 2"), "user:Knapp danach", "facts")),
+            "REQ-062.2 the message follows the answer: " + shape(input));
+        require(titles(run, "Du: Knapp danach") == 1 && titles(run, "Du (wartet)") == 0 && sessions.containing("Knapp danach").size() == 1,
+            "REQ-062.2 the line is sent, in a further run with its own audit session");
+    }
+
+    // REQ-062.7: the further run cannot deliver the late message.
+    private void lateUndeliverable() throws Exception {
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 3) throw new AgentAuditSession.ModelFailure("network_error");
+            complete(events, attempt == 1 ? call("vehicle_info", "{}") : answer("DA " + attempt));
+        });
+        Ending ending = new Ending(model, (run, out) -> out.set(run.send("Spät und verloren")));
+        AgentRun run = ending.run;
+        await(() -> !run.running() && model.requests.size() == 3, "further run failed");
+        open();
+        await(() -> typed().equals("Spät und verloren"), "REQ-062.7 the late message returns to the input line");
+        require(ending.result.get() == null && "network_error".equals(run.outcome()), "REQ-062.7 specific outcome: " + run.outcome());
+        SystemClock.sleep(300);
+        require(model.requests.size() == 3, "REQ-062.7 no automatic retry");
+        onMain(() -> input().setText(""));
+        close();
+    }
+
+    // REQ-062.7: Abbrechen while the run writes its end takes the waiting message back; afterwards the run has ended.
+    private void lateCancel() throws Exception {
+        Model model = new Model((request, attempt, events) -> complete(events, attempt == 1 ? call("vehicle_info", "{}") : answer("ENDE " + attempt)));
+        Ending ending = new Ending(model, (run, out) -> {
+            out.set(run.send("Doch nicht"));
+            run.cancel();
+        });
+        AgentRun run = ending.run;
+        await(() -> !run.running(), "ended");
+        open();
+        await(() -> typed().equals("Doch nicht"), "REQ-062.7 cancel returns the waiting text");
+        SystemClock.sleep(300);
+        require(ending.returnedAtOnce() && ending.result.get() == null && model.requests.size() == 2 && "completed".equals(run.outcome())
+            && titles(run, "Du: Doch nicht · nicht gesendet") == 1, "REQ-062.7 nothing further is sent, the finished answer stays: " + run.outcome());
+        onMain(() -> input().setText(""));
+        close();
+        run.cancel();
+        require("completed".equals(run.outcome()) && !run.running(), "Abbrechen after the end changes nothing");
+        AgentRun fresh = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        await(() -> !fresh.running(), "new diagnosis");
+        require(fresh != run && AgentRun.current() == fresh && !model.requests.get(2).contains("ENDE 2"),
+            "REQ-062.3 a one-tap start after the end begins a new conversation");
+    }
+
+    private interface Action { void run(AgentRun run, AtomicReference<String> result) throws Exception; }
+
+    /** A live diagnosis during whose end, after the decision and before the report, another thread acts. */
+    private final class Ending {
+        final AgentRun run;
+        final AtomicReference<String> result = new AtomicReference<>("not run");
+        private final AtomicReference<Boolean> returned = new AtomicReference<>();
+        private final AtomicReference<Throwable> failed = new AtomicReference<>();
+        Ending(Model model, Action action) throws Exception {
+            AtomicReference<AgentRun> started = new AtomicReference<>();
+            Hooked source = new Hooked(service.liveDiagnosisSource());
+            source.onClose = () -> {
+                Thread thread = new Thread(() -> {
+                    try { action.run(started.get(), result); }
+                    catch (Throwable e) { failed.set(e); }
+                });
+                thread.start();
+                join(thread, 1_500);
+                returned.set(!thread.isAlive());
+            };
+            started.set(AgentRun.startLive(context, source, model));
+            run = started.get();
+            await(() -> returned.get() != null, "the end of the run reached");
+        }
+        boolean returnedAtOnce() {
+            if (failed.get() != null) throw new AssertionError(failed.get());
+            return returned.get();
+        }
+    }
+
+    // REQ-062.3/.7: a cancelled run ignores a second Abbrechen, and the next one-tap start begins a new conversation.
+    private void cancelledThenStart() throws Exception {
+        CountDownLatch reply = new CountDownLatch(1);
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) { hold(reply); complete(events, answer("ABGEBROCHEN")); }
+            else complete(events, attempt == 2 ? call("vehicle_info", "{}") : answer("NEU"));
+        });
+        AgentRun run = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        try {
+            await(() -> model.requests.size() == 1, "in flight");
+            run.cancel();
+            run.cancel();
+            require("cancelled".equals(run.outcome()), "second Abbrechen changes nothing");
+        } finally { reply.countDown(); }
+        await(() -> service.liveDiagnosisSource().gate() == null, "session released");
+        SystemClock.sleep(500); // the cancelled run's audit ends on its own thread
+        AgentRun fresh = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        await(() -> !fresh.running(), "new diagnosis after cancel");
+        require(fresh != run && "completed".equals(fresh.outcome()) && input(model, 1).length() == 1,
+            "REQ-062.3 a one-tap start after Abbrechen begins a new conversation: " + fresh.outcome());
     }
 
     // REQ-062.4: the limits start anew with the dispatch of the request that carries a message, also when no reply arrives.
     private void dispatchedLimits() throws Exception {
-        CountDownLatch reply = new CountDownLatch(1);
+        CountDownLatch reply = new CountDownLatch(1), lost = new CountDownLatch(1);
         Model model = new Model((request, attempt, events) -> {
             if (attempt == 1) complete(events, call("vehicle_info", "{}"));
             else if (attempt == 2) { hold(reply); complete(events, answer("VOR DER NACHFRAGE")); }
-            else throw new AgentAuditSession.ModelFailure("network_error");
+            else { hold(lost); throw new AgentAuditSession.ModelFailure("network_error"); }
         });
-        AgentRun run = AgentRun.startLive(context, service.liveDiagnosisSource(), model);
+        Hooked source = new Hooked(service.liveDiagnosisSource());
+        AtomicReference<Integer> recorded = new AtomicReference<>();
+        source.onDeadline = () -> {
+            try { recorded.set(count(sessions.containing("Geht raus DISPATCH-MARKE").get(0), "request_dispatched")); }
+            catch (Exception e) { throw new AssertionError(e); }
+        };
+        AgentRun run = AgentRun.startLive(context, source, model);
         await(() -> model.requests.size() == 2, "answer in flight");
-        require(run.send("Geht raus") == null, "queued");
+        require(run.send("Geht raus DISPATCH-MARKE") == null, "queued");
         SystemClock.sleep(800);
+        long before = run.deadlineAt();
         reply.countDown();
+        try {
+            await(() -> model.requests.size() == 3 && recorded.get() != null, "follow-up request dispatched");
+            require(recorded.get() == 2, "REQ-062.4 the new deadline takes over before the dispatch is written to the audit: " + recorded.get());
+            await(() -> {
+                List<RecordingDiagnosis.Step> steps = run.steps();
+                return run.deadlineAt() > before + 500 && steps.stream().anyMatch(step -> step.title.startsWith("Anfrage 1 von")
+                    && RecordingDiagnosis.Step.RUNNING.equals(step.state) && step.requests == 1 && step.tools == 0);
+            }, "REQ-062.4 the renewed limits are shown while the reply is still awaited");
+        } finally { lost.countDown(); }
         await(() -> !run.running(), "failed follow-up request");
-        List<RecordingDiagnosis.Step> steps = run.steps();
-        RecordingDiagnosis.Step request = steps.stream().filter(step -> step.title.startsWith("Anfrage 1 von") && step.title.contains("network_error"))
-            .findFirst().orElse(null);
-        require("network_error".equals(run.outcome()) && model.requests.size() == 3 && model.deadlines.get(2) > model.deadlines.get(1) + 500
-            && request != null && request.requests == 1 && request.tools == 0,
+        require("network_error".equals(run.outcome()) && model.requests.size() == 3 && model.deadlines.get(2) > model.deadlines.get(1) + 500,
             "REQ-062.4 the dispatched request runs under the new limits: " + run.outcome() + " " + model.deadlines);
-        require(steps.stream().anyMatch(step -> step.title.equals("Du: Geht raus · nicht gesendet")), "REQ-062.7 without a reply the text returns");
+        require(titles(run, "Du: Geht raus DISPATCH-MARKE · nicht gesendet") == 1, "REQ-062.7 without a reply the text returns");
     }
 
     // REQ-062.3: closing an ended source again leaves the next diagnosis on the same connection alone.
@@ -355,7 +455,7 @@ final class FollowUpAcceptance {
     /** The real live source with one-time hooks at the edges of a run. */
     private static final class Hooked implements RecordingDiagnosis.LiveSource {
         private final RecordingDiagnosis.LiveSource real;
-        volatile Runnable onClose, beforeCommit;
+        volatile Runnable onClose, beforeCommit, onDeadline;
         private int ownChecks;
         Hooked(RecordingDiagnosis.LiveSource real) { this.real = real; }
         @Override public String gate() {
@@ -374,7 +474,11 @@ final class FollowUpAcceptance {
         @Override public AgentAuditSession.ToolResult tool(String name, String args, RecordingDiagnosis.RecordProgress progress) throws Exception {
             return real.tool(name, args, progress);
         }
-        @Override public void renew(long deadlineMs) throws Exception { real.renew(deadlineMs); }
+        @Override public void extend(long deadlineMs) {
+            if (onDeadline != null) onDeadline.run();
+            real.extend(deadlineMs);
+        }
+        @Override public void renew() throws Exception { real.renew(); }
         @Override public RecordingDiagnosis.LiveSource followUp() { return real.followUp(); }
         @Override public void stop() { real.stop(); }
         @Override public void close() {
@@ -410,6 +514,8 @@ final class FollowUpAcceptance {
             type("Nachricht unterwegs");
             await(() -> model.requests.size() == requests + 1, "message in flight");
             type("Nachricht wartet");
+            require(AgentRun.startLive(context, service.liveDiagnosisSource(), model) == run && model.requests.size() == requests + 1,
+                "REQ-059.3 a start while messages are in flight and waiting opens the running diagnosis");
             onMain(() -> require(input().length() == 0, "accepted messages leave the input line"));
             onMain(() -> AgentActivity.resumed.pressCancel());
             await(() -> !run.running(), "cancelled");

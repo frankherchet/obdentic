@@ -505,9 +505,11 @@ public final class ObdService extends Service {
         /** REQ-062.8: a further run of the conversation stays bound to this session; after a reconnect its gate refuses it. */
         public RecordingDiagnosis.LiveSource followUp() { return new LiveDiagnosisSource(token,link,epoch); }
 
-        /** REQ-062.4: a delivered message starts the live budget and the time limit anew; no vehicle traffic. */
-        public void renew(long deadlineMs) throws Exception {
-            deadline=deadlineMs;
+        /** REQ-062.4: the new time limit of a follow-up request, effective at once. */
+        public void extend(long deadlineMs) { deadline=deadlineMs; }
+
+        /** REQ-062.4: the live budget starts anew; no vehicle traffic. */
+        public void renew() throws Exception {
             await(worker.submit(() -> {
                 if(token!=generation || !execute("assistant.begin","").optBoolean("ok")) throw new AgentAuditSession.ModelFailure("session_changed");
                 if(stopped) NativeCore.cancel(handle);

@@ -88,7 +88,6 @@ public final class AgentRun implements RecordingDiagnosis.View {
 
     private String admit(String text) {
         boolean ended = outcome != null;
-        if (!ended && talk.closing) return "Der Lauf wird gerade abgeschlossen · bitte gleich erneut senden";
         if (ended) {
             if (run.sourceGone()) return (live ? "Die Live-Verbindung dieser Diagnose ist beendet" : "Die Aufnahme ist nicht mehr verfügbar")
                 + " · bitte eine neue Diagnose starten";
@@ -117,7 +116,22 @@ public final class AgentRun implements RecordingDiagnosis.View {
     public long deadlineAt() { return deadlineAt; }
     /** Seconds the run has taken so far, frozen at its end. */
     public long elapsedSeconds() { long end = endedAt; return ((end == 0 ? SystemClock.elapsedRealtime() : end) - startedAt) / 1000; }
-    public void cancel() { run.cancel(); }
+    /** Abbrechen. While a run only writes its end, it takes the waiting messages back; its finished answer stays. */
+    public void cancel() {
+        for (;;) {
+            RecordingDiagnosis target;
+            synchronized (talk) {
+                if (outcome != null) return;
+                if (talk.closing) {
+                    giveBack();
+                    announce();
+                    return;
+                }
+                target = run;
+            }
+            if (target.cancel()) return; // else it decided to end meanwhile
+        }
+    }
 
     /** The window leaves: what was typed stays with the conversation. */
     void keepDraft(String typed) { synchronized (talk) { draft = join(draft, typed); } }
@@ -143,12 +157,26 @@ public final class AgentRun implements RecordingDiagnosis.View {
         outcome = status; finding = result; evidence = found;
         talk.closing = false;
         endedAt = SystemClock.elapsedRealtime();
+        if ("completed".equals(status) && talk.waiting()) { // REQ-062.2: sent while the run wrote its end
+            keepAnswer();
+            followUp();
+            return;
+        }
+        giveBack();
+        announce();
+    }
+
+    /** Messages without a reply go back to the input line (REQ-062.7). */
+    private void giveBack() {
         String returned = "";
         for (Conversation.Message message : talk.undelivered()) {
             returned = join(returned, message.text);
             show(line(message, "Du: " + message.text + " · nicht gesendet", RecordingDiagnosis.Step.FAILED));
         }
         draft = join(returned, draft);
+    }
+
+    private void announce() {
         main.post(() -> { Listener window; synchronized (talk) { window = listener; } if (window != null) window.finished(); });
     }
 

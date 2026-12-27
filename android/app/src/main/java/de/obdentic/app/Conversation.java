@@ -13,8 +13,8 @@ import org.json.JSONObject;
  * follow-up messages that are not delivered yet. It lives until the next one-tap start or the end of the process.
  *
  * <p>Its monitor is the one lock of the conversation, shared with {@link AgentRun} and taken on the main thread, so it is
- * never held across storage I/O. A run that decides to end says so under it ({@link #closing}); from then until its
- * outcome is reported no message is taken and a cancellation changes nothing.
+ * never held across storage I/O. A run that decides to end says so under it ({@link #closing}). Messages sent from then on
+ * wait for a further run, and a cancellation only takes them back.
  */
 final class Conversation {
     static final class Message {
