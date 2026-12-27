@@ -27,11 +27,12 @@ public final class AcceptanceRunner extends Instrumentation {
     private final StringBuilder report = new StringBuilder();
     private boolean screenOff;
     /** Default runs never lock the phone; pass `-e screenOff true` to also exercise a real screen-off period. */
-    private boolean throughputOnly;
+    private boolean throughputOnly, startOnly;
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         screenOff = arguments != null && "true".equals(arguments.getString("screenOff"));
         throughputOnly = arguments != null && "true".equals(arguments.getString("throughputOnly"));
+        startOnly = arguments != null && "true".equals(arguments.getString("startOnly"));
         start();
     }
     @Override public void onStart() {
@@ -54,6 +55,17 @@ public final class AcceptanceRunner extends Instrumentation {
             passed("The visible app keeps the display awake");
             waitFor(() -> ObdService.current != null, "service creation");
             service = ObdService.current;
+            if (!throughputOnly) {
+                UiStructureAcceptance.startPage(this, service, this::shoot);
+                activity = LiveGridAcceptance.front(this::onMain, 15000);
+                passed("Vehicle overview (REQ-055): Start on launch, four tabs, disconnected and connected actions, recovery and no traffic from navigation");
+            }
+            if (startOnly) {
+                result.putString("stream", report.toString() + "\nSTART ACCEPTANCE PASSED\n");
+                RecordingExporter.setAuto(getTargetContext(), userAutoExport); restoreAdapterPrefs(adapterPrefs, userAdapter);
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             runOnMainSync(service::setDemo);
             waitFor(() -> "ready".equals(service.snapshot().optString("phase")) && !service.snapshot().optBoolean("busy"), "demo initialization");
             if (throughputOnly) {
@@ -111,7 +123,7 @@ public final class AcceptanceRunner extends Instrumentation {
             passed("Recordings tab with 3000 extra recordings (REQ-028.13): opens fast, lists the newest 30, states how many older ones are not shown, snapshots stay fast; export folder and one-tap export directly visible, settings closed, the first file without scrolling");
             UiStructureAcceptance.run(this, service, this::shoot);
             activity = LiveGridAcceptance.front(this::onMain, 15000); // recreated by the checks
-            passed("Task-oriented UI: bottom navigation Live/Diagnose/Aufnahmen only, adapter and vehicles from the labelled header, back and Android back return to the work area, 'Adapter verbinden' opens the adapter view without a search, 'Demo starten' stays on Live with the simulation named, Diagnose shows fault codes and vehicle before the closed special checks, opening/recreating/returning starts no job and sends nothing, no raw traffic or debug action, empty/timeout/successful fault-code answers distinguished, a failure names a recording only when it exists, large text stacks the header without cutting it, landscape keeps the work area");
+            passed("Task-oriented UI: Start/Live/Diagnose/Aufnahmen, context targets and back navigation, offline entry actions, diagnosis order, no traffic from navigation, large text and landscape");
             passed("Pending feedback (REQ-021): disabled pending button with text, indicator and content description, tap while pending ignored, state survives tab switch and Activity recreation, ends on the observed target state, time-limit message and usable button, announcements, real recording start and stop");
             AccountAcceptance.run(getTargetContext());
             passed("ChatGPT account engine (#327, REQ-042 to REQ-044) against a fake authorization server and fake browser: authorization request, loopback listener, callback checks, code exchange, ID-token validation, plan-scope-missing state, status, one-time dialog, one account, no browser/port, Keystore-encrypted record, unreadable record, access token and refresh rotation (serialized, earliest_refresh_at, terminal and temporary errors, invalid_client), revocation with retries, races with disconnect, no requests without an account, minimal requests, no path to the vehicle session, log masking");
@@ -141,6 +153,7 @@ public final class AcceptanceRunner extends Instrumentation {
             String filename = service.snapshot().getString("recording");
             File file = new File(new File(getTargetContext().getFilesDir(), "recordings"), filename);
             waitFor(() -> file.length() > 500, "recording evidence");
+            UiStructureAcceptance.keepRecording(this, service, filename);
             deleteRecording(filename,"Aufzeichnung vor dem Löschen stoppen");
             require(!UiStructureAcceptance.deleteEnabled(this,filename),"REQ-055.5 the running recording cannot be deleted from its file actions");
             require(file.isFile()&&filename.equals(service.snapshot().optString("recording")),"Active recording cannot be deleted");
