@@ -93,7 +93,8 @@ public class MainActivity extends Activity {
     private final Map<String,ArrayList<Float>> histories=new HashMap<>();
     private final Map<String,String> lastSamples=new HashMap<>();
     private JSONObject state=new JSONObject();
-    private LinearLayout body, nav;
+    private LinearLayout workbench, header, scrollContent, body, nav, contextBar;
+    private String adapterProblem;
     private ScrollView scroll;
     private TextView pageTitle, status, udsIndicator, udsRemaining;
     private Button back, modeButton;
@@ -104,13 +105,15 @@ public class MainActivity extends Activity {
     /** The account dialogs, for the phone acceptance. */
     public volatile Dialog firstUseDialog, disconnectDialog;
     private AlertDialog networkSettingsDialog;
-    /** Three work areas in the bottom navigation; the adapter, vehicle and account views are context targets opened from the header and return to the last work area. */
-    enum Screen { LIVE, DIAGNOSE, AUFNAHMEN, ADAPTER, FAHRZEUGE, KONTO;
-        boolean main(){return this==LIVE||this==DIAGNOSE||this==AUFNAHMEN;}
-        /** A missing, old or unknown saved name opens Live. */
-        static Screen parse(String name){if(name!=null)for(Screen s:values())if(s.name().equals(name))return s;return LIVE;}
+    /** Bottom tabs have labels; context targets return to the originating tab. */
+    enum Screen {
+        START("Start"), LIVE("Live"), DIAGNOSE("Diagnose"), AUFNAHMEN("Aufnahmen"), ADAPTER(null), FAHRZEUGE(null), KONTO(null);
+        final String tab;
+        Screen(String tab){this.tab=tab;}
+        boolean main(){return tab!=null;}
+        static Screen parse(String name){for(Screen s:values())if(s.name().equals(name))return s;return START;}
     }
-    private Screen screen=Screen.LIVE, returnTo=Screen.LIVE;
+    private Screen screen=Screen.START, returnTo=Screen.START;
     /** Collapsed sections, kept across refresh and rotation; opening one starts nothing. */
     private boolean moreChecks, recordingSettings;
     private final java.util.HashSet<String> fileActions=new java.util.HashSet<>();
@@ -125,26 +128,30 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved){AppLog.init(this);
         setTheme(android.R.style.Theme_Material_NoActionBar);
         super.onCreate(saved);
-        if(saved!=null){screen=Screen.parse(saved.getString("screen"));Screen r=Screen.parse(saved.getString("returnTo"));returnTo=r.main()?r:Screen.LIVE;moreChecks=saved.getBoolean("moreChecks");recordingSettings=saved.getBoolean("recordingSettings");ArrayList<String> open=saved.getStringArrayList("fileActions");if(open!=null)fileActions.addAll(open);pendingExport=saved.getString("pendingExport","");}
-        launchDemo="demo".equals(getIntent().getStringExtra("mode"));
+        if(saved!=null){screen=Screen.parse(saved.getString("screen"));Screen r=Screen.parse(saved.getString("returnTo"));returnTo=r.main()?r:Screen.START;moreChecks=saved.getBoolean("moreChecks");recordingSettings=saved.getBoolean("recordingSettings");ArrayList<String> open=saved.getStringArrayList("fileActions");if(open!=null)fileActions.addAll(open);pendingExport=saved.getString("pendingExport","");}
+        launchDemo=saved==null&&"demo".equals(getIntent().getStringExtra("mode"));
+        if(launchDemo)screen=Screen.LIVE;
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
-        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(BG);
-        root.setOnApplyWindowInsetsListener((v,insets)->{v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());return insets;});
-        setContentView(root);
+        workbench=new LinearLayout(this);workbench.setOrientation(LinearLayout.VERTICAL);workbench.setBackgroundColor(BG);
+        workbench.setOnApplyWindowInsetsListener((v,insets)->{v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());return insets;});
+        setContentView(workbench);
+        header=new LinearLayout(this);header.setOrientation(LinearLayout.VERTICAL);workbench.addView(header);
         LinearLayout heading=row();heading.setPadding(dp(12),dp(6),dp(16),dp(2));
         back=button("Zurück",this::goBack);back.setVisibility(View.GONE);heading.addView(back,new LinearLayout.LayoutParams(-2,-2));
-        pageTitle=text("Live",20,TEXT);pageTitle.setTypeface(null,Typeface.BOLD);pageTitle.setPadding(dp(8),0,dp(8),0);if(Build.VERSION.SDK_INT>=28)pageTitle.setAccessibilityHeading(true);heading.addView(pageTitle,new LinearLayout.LayoutParams(0,-2,1));
+        pageTitle=text("",20,TEXT);pageTitle.setTypeface(null,Typeface.BOLD);pageTitle.setPadding(dp(8),0,dp(8),0);if(Build.VERSION.SDK_INT>=28)pageTitle.setAccessibilityHeading(true);heading.addView(pageTitle,new LinearLayout.LayoutParams(0,-2,1));
         udsIndicator=text("UDS erweiterte Sitzung aktiv",11,ACCENT);udsIndicator.setGravity(Gravity.CENTER);udsIndicator.setMaxWidth(dp(150));udsIndicator.setPadding(dp(7),dp(6),dp(7),dp(6));udsIndicator.setBackground(surface(0xff203f3a,10));udsIndicator.setVisibility(View.GONE);heading.addView(udsIndicator);
-        root.addView(heading);
+        header.addView(heading);
         // the context bar: connection/mode opens the adapter view, the vehicle name the vehicle list; stacked when the text would not fit side by side
-        LinearLayout context=flow();context.setPadding(dp(16),0,dp(16),dp(2));
+        contextBar=flow();contextBar.setPadding(dp(16),0,dp(16),dp(2));
         modeButton=button("STARTET",()->show(Screen.ADAPTER));modeButton.setTag("context-adapter");modeButton.setTypeface(null,Typeface.BOLD);modeButton.setTextSize(13);
-        context.addView(modeButton,flowParams(context));
-        chip=button("Kein Fahrzeug gewählt",()->show(Screen.FAHRZEUGE));chip.setTag("context-vehicle");chip.setTextSize(13);
-        context.addView(chip,flowParams(context));root.addView(context);
-        status=text("",13,MUTED);status.setMaxLines(4);status.setEllipsize(android.text.TextUtils.TruncateAt.END);status.setPadding(dp(20),dp(2),dp(20),dp(4));status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);status.setVisibility(View.GONE);root.addView(status);
-        scroll=new ScrollView(this);scroll.setFillViewport(true);body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(16),dp(0),dp(16),dp(20));scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        nav=row();nav.setPadding(dp(4),dp(6),dp(4),dp(6));root.addView(nav);buildNav();
+        chip=button("Kein Fahrzeug gewählt",()->show(Screen.FAHRZEUGE));chip.setTag("context-vehicle");
+        header.addView(contextBar);
+        status=text("",13,MUTED);status.setMaxLines(4);status.setEllipsize(android.text.TextUtils.TruncateAt.END);status.setPadding(dp(20),dp(2),dp(20),dp(4));status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);status.setVisibility(View.GONE);header.addView(status);
+        scroll=new ScrollView(this);scroll.setFillViewport(true);
+        scrollContent=new LinearLayout(this);scrollContent.setOrientation(LinearLayout.VERTICAL);scroll.addView(scrollContent);
+        body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(16),dp(0),dp(16),dp(20));scrollContent.addView(body);
+        workbench.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        nav=row();nav.setPadding(dp(4),dp(6),dp(4),dp(6));workbench.addView(nav);buildNav();
         // Starting from the visible Activity is allowed. The service promotes itself
         // once a real Bluetooth connection has the required runtime permissions.
         startService(new Intent(this,ObdService.class));
@@ -222,7 +229,11 @@ public class MainActivity extends Activity {
         if(screen==Screen.DIAGNOSE||screen==Screen.AUFNAHMEN||screen==Screen.ADAPTER)key+="|"+state.optBoolean("busy");
         if(screen==Screen.DIAGNOSE)key+="|"+state.opt("diagnostics")+"|"+state.opt("jobResult")+"|"+state.opt("vehicle")+"|"+state.opt("throughput");
         if(screen==Screen.AUFNAHMEN)key+="|"+shownRecords()+"|"+array("records").length()+"|"+RecordingExporter.folder(this)+"|"+RecordingExporter.auto(this)+"|"+state.optString("replayFile");
-        if(screen==Screen.ADAPTER)key+="|"+array("devices").toString()+"|"+state.optBoolean("autoConnect")+"|"+state.optBoolean("autoPending")+"|"+state.optString("knownAdapter")+"|"+state.optBoolean("autoDtc",true);
+        if(screen==Screen.ADAPTER){
+            adapterProblem=Build.VERSION.SDK_INT<31&&checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED
+                ? "Standortberechtigung für die Bluetooth-Suche fehlt" : service().environmentBlocker();
+            key+="|"+array("devices").toString()+"|"+state.optBoolean("autoConnect")+"|"+state.optBoolean("autoPending")+"|"+state.optString("knownAdapter")+"|"+state.optBoolean("autoDtc",true)+"|"+adapterProblem;
+        }
         if(screen==Screen.ADAPTER||screen==Screen.KONTO)key+="|"+ChatGptAccount.get(this).snapshot().version;
         if(!key.equals(structure)){structure=key;int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));}
         updateValues();
@@ -249,13 +260,28 @@ public class MainActivity extends Activity {
     private static boolean positiveUdsResponse(Object response){if(response instanceof JSONArray){JSONArray bytes=(JSONArray)response;return bytes.length()>0&&bytes.optInt(0,-1)==0x62;}if(response instanceof String)return ((String)response).trim().toLowerCase(java.util.Locale.ROOT).startsWith("62");return false;}
     private boolean udsCandidatesExpected(){if(state.optInt("udsCandidates",0)>0)return true;JSONArray candidates=state.optJSONArray("udsCandidates");if(candidates!=null&&candidates.length()>0)return true;for(int i=0;i<array("signals").length();i++){JSONObject signal=array("signals").optJSONObject(i);if(signal==null)continue;String protocol=signalField(signal,"protocol").toLowerCase(java.util.Locale.ROOT),session=signalField(signal,"session_requirement").toLowerCase(java.util.Locale.ROOT);if(protocol.equals("uds")||signal.optBoolean("session_required")||session.contains("extended")||session.contains("required"))return true;}return false;}
     private void buildNav(){
-        nav.removeAllViews();Screen[] areas={Screen.LIVE,Screen.DIAGNOSE,Screen.AUFNAHMEN};String[] titles={"Live","Diagnose","Aufnahmen"};
-        for(int i=0;i<areas.length;i++){final Screen next=areas[i];boolean selected=screen==next;
-            Button b=button(titles[i],()->show(next));b.setTextSize(13);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(2),dp(4),dp(2),dp(4));b.setTextColor(selected?BG:MUTED);b.setBackground(surface(selected?ACCENT:CARD,12));b.setBackgroundTintList(null);b.setSelected(selected);
+        boolean overview=screen==Screen.START;
+        LinearLayout container=overview?scrollContent:workbench;
+        if(header.getParent()!=container){
+            ((LinearLayout)header.getParent()).removeView(header);
+            container.addView(header,0,new LinearLayout.LayoutParams(-1,-2));
+        }
+        contextBar.removeAllViews();
+        contextBar.setOrientation(overview||narrow()?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
+        chip.setTextSize(overview?22:13);
+        chip.setTypeface(null,overview?Typeface.BOLD:Typeface.NORMAL);
+        int gravity=overview?Gravity.START|Gravity.CENTER_VERTICAL:Gravity.CENTER;
+        chip.setGravity(gravity);modeButton.setGravity(gravity);
+        if(overview)contextBar.addView(chip,flowParams(contextBar));
+        contextBar.addView(modeButton,flowParams(contextBar));
+        if(!overview)contextBar.addView(chip,flowParams(contextBar));
+        nav.removeAllViews();
+        for(Screen next:Screen.values()){if(!next.main())continue;boolean selected=screen==next;
+            Button b=button(next.tab,()->show(next));b.setTextSize(13);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(2),dp(4),dp(2),dp(4));b.setTextColor(selected?BG:MUTED);b.setBackground(surface(selected?ACCENT:CARD,12));b.setBackgroundTintList(null);b.setSelected(selected);
             if(Build.VERSION.SDK_INT>=30)b.setStateDescription(selected?"ausgewählt":"");
             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-2,1);p.setMargins(dp(2),0,dp(2),0);nav.addView(b,p);}
         boolean context=!screen.main();back.setVisibility(context?View.VISIBLE:View.GONE);
-        if(context)back.setContentDescription("Zurück zu "+titles[java.util.Arrays.asList(areas).indexOf(returnTo)]);
+        if(context)back.setContentDescription("Zurück zu "+returnTo.tab);
         syncBack();
     }
     /** REQ-042.1, REQ-042.10, REQ-042.12: the optional ChatGPT account section. Never touches the vehicle service. */
@@ -420,7 +446,32 @@ public class MainActivity extends Activity {
     static final String TRANSITIONAL="Übergangswert · nicht gezählt";
     private static String duration(long ms){long s=ms/1000;return s>=60?(s/60)+" min "+(s%60)+" s":s+" s";}
     private void render(){body.removeAllViews();valueViews.clear();freshnessViews.clear();graphViews.clear();rangeViews.clear();udsRemaining=null;coverageView=null;smartSummary=smartChanges=smartSessions=null;
-        switch(screen){case LIVE:live();break;case DIAGNOSE:diagnose();break;case AUFNAHMEN:recordings();break;case ADAPTER:connection();break;case FAHRZEUGE:vehicles();break;default:accountTab();}}
+        switch(screen){case START:overview();break;case LIVE:live();break;case DIAGNOSE:diagnose();break;case AUFNAHMEN:recordings();break;case ADAPTER:connection();break;case FAHRZEUGE:vehicles();break;case KONTO:accountTab();break;}}
+
+    /** REQ-055: the header carries vehicle and source; shortcuts only open existing views. */
+    private void overview(){
+        title("Start");
+        String mode=state.optString("mode","live");
+        boolean ready="ready".equals(state.optString("phase"));
+        LinearLayout actions=card();
+        if(ready&&"live".equals(mode)){
+            note(actions,"DIAGNOSE",ACCENT);
+            note(actions,"Fehlercodes lesen oder Fahrzeug und Steuergeräte erfassen.",MUTED);
+            primary(addButton(actions,"Fahrzeug prüfen",()->show(Screen.DIAGNOSE)));
+            addButton(actions,"Live-Messwerte",()->show(Screen.LIVE));
+        }else if(ready||"replay".equals(mode)){
+            note(actions,"MESSWERTE",ACCENT);
+            primary(addButton(actions,"Live-Messwerte",()->show(Screen.LIVE)));
+        }else{
+            note(actions,"VERBINDUNG",ACCENT);
+            note(actions,"Mit einem Adapter Messwerte lesen oder die App ohne Fahrzeug ausprobieren.",MUTED);
+            primary(addButton(actions,"Adapter verbinden",()->show(Screen.ADAPTER)));
+            addButton(actions,"Demo starten",this::startDemo);
+        }
+        addButton(actions,"Aufnahmen",()->show(Screen.AUFNAHMEN));
+    }
+
+    private void startDemo(){act(()->service().setDemo());if(screen!=Screen.LIVE)show(Screen.LIVE);}
     /** #418: a diagnosis runs in the agent window; while one runs, every start button reopens it instead of starting another. */
     private static boolean agentRunning(){AgentRun run=AgentRun.current();return run!=null&&run.running();}
     /** A finished run stays viewable until the next one starts, so its outcome and finding remain reachable (REQ-059.4). */
@@ -461,7 +512,7 @@ public class MainActivity extends Activity {
             LinearLayout c=card();note(c,"VERBINDUNG STARTEN",ACCENT);
             note(c,"Verbinde deinen OBD-Adapter, um Messwerte zu lesen. Ohne Fahrzeug zeigt die Demo simulierte Werte.",MUTED);
             primary(addButton(c,"Adapter verbinden",()->show(Screen.ADAPTER)));
-            addButton(c,"Demo starten",()->act(()->service().setDemo()));
+            addButton(c,"Demo starten",this::startDemo);
             if(recordingNow){actionButton(c,REC_STOP,"","Aufzeichnung stoppen",true,()->perform(REC_STOP,"",()->service().stopRecording()));smallNote(c,"● Aufzeichnung läuft · "+state.optString("recording"),ACCENT);}
             return;
         }
@@ -1073,6 +1124,9 @@ public class MainActivity extends Activity {
     private void connection(){
         title("Adapter");
         LinearLayout c=card();note(c,"ADAPTER SUCHEN",ACCENT);
+        if(adapterProblem!=null)note(c,adapterProblem,TEXT);
+        if(ObdService.BLUETOOTH_OFF.equals(adapterProblem))
+            addButton(c,"Bluetooth-Einstellungen",()->act(()->startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS))));
         primary(actionButton(c,SCAN,"","Adapter suchen",true,this::requestScan));
         if(state.optBoolean("autoPending")||service().pending.isPending(AUTO_STOP.key))actionButton(c,AUTO_STOP,"","Automatische Verbindung stoppen",true,()->perform(AUTO_STOP,"",()->service().stopAutoConnect()));
         if(!state.optString("phase").equals("idle")||service().pending.isPending(DISCONNECT.key))actionButton(c,DISCONNECT,"","Verbindung trennen",true,()->perform(DISCONNECT,"",()->service().disconnect()));
@@ -1084,7 +1138,7 @@ public class MainActivity extends Activity {
         actionButton(auto,AUTO_CONNECT,"","Automatisch verbinden: "+(autoOn?"an":"aus"),true,()->perform(AUTO_CONNECT,"",()->service().setAutoConnect(!autoOn)));
         boolean dtcOn=state.optBoolean("autoDtc",true);
         actionButton(auto,AUTO_DTC,"","Fehlerspeicher beim Verbinden lesen: "+(dtcOn?"an":"aus"),true,()->perform(AUTO_DTC,"",()->service().setAutoDtc(!dtcOn)));
-        LinearLayout demo=card();note(demo,"OHNE FAHRZEUG TESTEN",ACCENT);note(demo,"Die Demo liefert simulierte Messwerte und Diagnoseantworten. Aufnahmen und Export lassen sich damit am Schreibtisch prüfen.",MUTED);addButton(demo,"Demo starten",()->{act(()->service().setDemo());show(Screen.LIVE);});
+        LinearLayout demo=card();note(demo,"OHNE FAHRZEUG TESTEN",ACCENT);note(demo,"Die Demo liefert simulierte Messwerte und Diagnoseantworten. Aufnahmen und Export lassen sich damit am Schreibtisch prüfen.",MUTED);addButton(demo,"Demo starten",this::startDemo);
         LinearLayout account=card();note(account,"CHATGPT-KONTO (OPTIONAL)",ACCENT);note(account,ChatGptAccount.get(this).snapshot().status.label,MUTED);
         addButton(account,"Konto öffnen",()->show(Screen.KONTO));
     }

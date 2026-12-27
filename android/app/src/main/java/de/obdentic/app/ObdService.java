@@ -205,11 +205,12 @@ public final class ObdService extends Service {
         main.removeCallbacks(retryTick); policy.userConnect(); pendingProfile=""; // REQ-020.4/.8: a manual connection is the user's own
         connectNow(address);
     }
+    static final String BLUETOOTH_OFF = "Bitte Bluetooth einschalten";
     /** The German reason why nothing may connect now (REQ-020.9), or null. */
-    private String environmentBlocker() {
+    String environmentBlocker() {
         if (!permitted()) return "Bluetooth-Berechtigungen fehlen";
         Boolean forced=bluetoothOverride; BluetoothAdapter adapter=adapter();
-        return (forced != null ? forced : adapter != null && adapter.isEnabled()) ? null : "Bitte Bluetooth einschalten";
+        return (forced != null ? forced : adapter != null && adapter.isEnabled()) ? null : BLUETOOTH_OFF;
     }
     private String connectBlocker() {
         String blocked=environmentBlocker();

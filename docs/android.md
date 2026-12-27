@@ -20,8 +20,11 @@ The UI never accepts raw commands, addresses or mutation capabilities.
   Live → Messwerte auswählen → Preset anwenden (REQ-025.6); unsupported signals are skipped.
   There is no recording-profile chooser: "Auswahl aufzeichnen" in the bar above the Live tiles starts a
   recording of the selection; while recording, "Aufzeichnung stoppen" takes its place (REQ-025.7).
-- Task-oriented navigation: the bottom bar holds only **Live**, **Diagnose** and **Aufnahmen**; the app
-  opens in Live. The header shows the page title and a context bar: the labelled connection/mode button
+- The app opens on **Start**, a vehicle overview with the selected vehicle and connection status. In a
+  live session, **Fahrzeug prüfen** opens Diagnose without running a scan; **Live-Messwerte** and
+  **Aufnahmen** open their existing views. Without a connection, Start offers **Adapter verbinden**,
+  **Demo starten** and **Aufnahmen**. The bottom bar holds **Start**, **Live**, **Diagnose** and **Aufnahmen**.
+  The header shows the page title and a context bar: the labelled connection/mode button
   (LIVE · GETRENNT / LIVE · ADAPTER / DEMO · SIMULIERT / REPLAY · DEMO|DATEI [· TEILAUFNAHME]) opens the
   adapter view, the vehicle name the vehicle list. "Zurück" and Android back return to the last work area;
   the view and the open sections survive rotation. Changing the view never starts a search or a job.

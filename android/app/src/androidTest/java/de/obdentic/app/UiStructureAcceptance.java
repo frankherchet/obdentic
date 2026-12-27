@@ -16,11 +16,101 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 
 /**
- * The task-oriented UI: three work areas, adapter and vehicles as context targets, the Live start surface, Diagnose ordered by result,
+ * The task-oriented UI: vehicle overview and work areas, adapter and vehicles as context targets, Diagnose ordered by result,
  * no raw-traffic view anywhere. Real Activity and service in demo; no adapter traffic is started by looking around.
  */
 final class UiStructureAcceptance {
     interface Shot { void shoot(Activity activity, String name); }
+
+    static void startPage(Instrumentation inst, ObdService service, Shot shot) throws Exception {
+        Activity a = front();
+        until(() -> onMain(inst, () -> title(a).equals("Start") && navLabels(a).equals("Start|Live|Diagnose|Aufnahmen")),
+            "REQ-055.1 fresh launch opens Start with exactly four tabs");
+        VehicleStore original = service.vehicles;
+        ObdService.Connector connector = service.connector;
+        Boolean permission = service.permissionOverride, bluetooth = service.bluetoothOverride;
+        java.io.File file = new java.io.File(inst.getTargetContext().getCacheDir(), "overview-" + System.nanoTime() + ".json");
+        try {
+            service.vehicles = new VehicleStore(file);
+            service.permissionOverride = true;
+            service.bluetoothOverride = true;
+            until(() -> onMain(inst, () -> modeText(a).equals("LIVE · GETRENNT") && hasText(a, "Kein Fahrzeug gewählt")),
+                "REQ-055.10 disconnected and no vehicle are separate");
+            shot.shoot(a, "acceptance-overview-disconnected.png");
+            long wire = service.wireEventCount();
+            click(inst, a, "Aufnahmen");
+            require(onMain(inst, () -> title(a).equals("Aufnahmen")), "REQ-055.10 library opens without an adapter");
+            click(inst, a, "Start");
+            click(inst, a, "Adapter verbinden");
+            require(onMain(inst, () -> title(a).equals("Adapter")) && !service.pending.isPending("scan")
+                && !"scanning".equals(service.snapshot().optString("phase")) && service.wireEventCount() == wire,
+                "REQ-055.6/.10 Start opens Adapter without searching even with permissions and Bluetooth available");
+            service.permissionOverride = false;
+            until(() -> onMain(inst, () -> title(a).equals("Adapter") && hasText(a, "Bluetooth-Berechtigungen fehlen")
+                && button(a, "Adapter suchen") != null), "REQ-055.10 permission explanation and recovery");
+            service.permissionOverride = true;
+            service.bluetoothOverride = false;
+            until(() -> onMain(inst, () -> hasText(a, "Bitte Bluetooth einschalten")
+                && button(a, "Bluetooth-Einstellungen") != null), "REQ-055.10 Bluetooth-off explanation and recovery");
+            click(inst, a, "Zurück");
+            require(onMain(inst, () -> title(a).equals("Start")), "REQ-055.1 adapter returns to Start");
+            inst.runOnMainSync(() -> UiNav.openVehicles(a));
+            require(onMain(inst, () -> title(a).equals("Fahrzeuge")), "REQ-055.1 vehicle list is distinct from Start");
+            inst.runOnMainSync(a::recreate);
+            until(() -> MainActivity.resumed != null && MainActivity.resumed != a, "vehicle context recreated");
+            Activity b = front();
+            until(() -> onMain(inst, () -> title(b).equals("Fahrzeuge")), "REQ-055.1 the context survives recreation");
+            click(inst, b, "Zurück");
+            require(onMain(inst, () -> title(b).equals("Start")) && service.wireEventCount() == wire,
+                "REQ-055.1/.6 return target survives recreation with no adapter traffic");
+
+            service.bluetoothOverride = true;
+            service.connector = ignored -> service.simulatedLink();
+            service.connect("AA:BB:CC:00:00:32");
+            until(() -> service.snapshot().optString("phase").equals("ready") && !service.snapshot().optBoolean("busy"), "synthetic live connection");
+            service.setSignals(new JSONArray());
+            String selected = service.snapshot().getJSONObject("vehicles").optString("selected");
+            require(!selected.isEmpty(), "synthetic vehicle selected");
+            service.renameVehicle(selected, "Testfahrzeug");
+            until(() -> onMain(inst, () -> modeText(b).equals("LIVE · ADAPTER") && hasText(b, "Testfahrzeug")
+                && button(b, "Fahrzeug prüfen") != null), "REQ-055.9 connected vehicle and actions");
+            shot.shoot(b, "acceptance-overview-connected.png");
+            long before = service.wireEventCount();
+            String job = String.valueOf(service.snapshot().opt("jobResult"));
+            click(inst, b, "Fahrzeug prüfen");
+            require(onMain(inst, () -> title(b).equals("Diagnose")), "REQ-055.9 Fahrzeug prüfen opens Diagnose");
+            click(inst, b, "Start"); click(inst, b, "Live-Messwerte");
+            require(onMain(inst, () -> title(b).equals("Live")), "REQ-055.9 Live-Messwerte opens Live");
+            click(inst, b, "Start");
+            require(service.wireEventCount() == before && job.equals(String.valueOf(service.snapshot().opt("jobResult"))),
+                "REQ-055.6/.9 Start actions do not start a job or send traffic");
+
+            service.disconnect();
+            until(() -> onMain(inst, () -> modeText(b).equals("LIVE · GETRENNT") && hasText(b, "Testfahrzeug")
+                && button(b, "Demo starten") != null), "REQ-055.10 the selected vehicle stays visible after disconnect");
+            click(inst, b, "Demo starten");
+            until(() -> onMain(inst, () -> title(b).equals("Live") && modeText(b).equals("DEMO · SIMULIERT")),
+                "REQ-055.10 Demo starts on simulated Live");
+            click(inst, b, "Start");
+            require(onMain(inst, () -> modeText(b).equals("DEMO · SIMULIERT") && button(b, "Live-Messwerte") != null
+                && button(b, "Fahrzeug prüfen") == null), "REQ-055.9 Start distinguishes Demo from connected Live");
+            click(inst, b, "Live");
+        } finally {
+            service.disconnect();
+            service.vehicles = original;
+            service.connector = connector;
+            service.permissionOverride = permission;
+            service.bluetoothOverride = bluetooth;
+            file.delete();
+        }
+    }
+
+    static void keepRecording(Instrumentation inst, ObdService service, String filename) throws Exception {
+        Activity a = front();
+        click(inst, a, "Start");
+        click(inst, a, "Live-Messwerte");
+        require(filename.equals(service.snapshot().optString("recording")), "REQ-055.9 the recording survives visiting Start");
+    }
 
     /** Demo ready and idle, MainActivity in front. Leaves demo ready on Live. */
     static void run(Instrumentation inst, ObdService service, Shot shot) throws Exception {
@@ -61,7 +151,7 @@ final class UiStructureAcceptance {
         require(onMain(inst, () -> title(a).equals("Fahrzeuge")), "REQ-055.1 the vehicle name opens the vehicle list in one tap");
         click(inst, a, "Live");
         require(onMain(inst, () -> title(a).equals("Live") && nav(a).equals("Live")), "REQ-055.1 a main tab switches directly from a context target");
-        require(onMain(inst, () -> navLabels(a).equals("Live|Diagnose|Aufnahmen")), "REQ-055.1 the bottom navigation holds exactly Live, Diagnose, Aufnahmen: " + onMain(inst, () -> navLabels(a)));
+        require(onMain(inst, () -> navLabels(a).equals("Start|Live|Diagnose|Aufnahmen")), "REQ-055.1 four tabs, with Start first");
 
         // an empty library offers the way to Live, no start button of its own
         require(service.snapshot().optString("recording").isEmpty() && service.snapshot().optString("autoRecording").isEmpty(), "no recording while the library is emptied");
@@ -95,40 +185,56 @@ final class UiStructureAcceptance {
         require(onMain(inst, () -> !hasText(b, "Debug") && !hasText(b, "TX ") && !hasText(b, "RX ") && !hasMonospace(b.getWindow().getDecorView())), "REQ-055.7 Diagnose shows no raw traffic or debug action");
         inst.runOnMainSync(() -> UiNav.closeMoreChecks(b));
 
-        largeTextAndLandscape(inst, service, shot);
+        largeTextAndLandscape(inst, shot);
         click(inst, front(), "Live");
     }
 
     /** Header, tab and actions stay distinguishable with large text and in landscape; nothing in the context bar is cut off. */
-    private static void largeTextAndLandscape(Instrumentation inst, ObdService service, Shot shot) throws Exception {
+    private static void largeTextAndLandscape(Instrumentation inst, Shot shot) throws Exception {
         String scale = shell(inst, "settings get system font_scale").trim();
         try {
             Activity old = front();
             shell(inst, "settings put system font_scale 1.3");
             until(() -> MainActivity.resumed != null && MainActivity.resumed != old && MainActivity.resumed.getResources().getConfiguration().fontScale > 1.2f, "large text applied");
             Activity big = front();
+            click(inst, big, "Start");
+            checkHeader(inst, big, "Start with large text");
+            require(onMain(inst, () -> {
+                Button live = button(big, "Live-Messwerte");
+                return live != null && complete(live) && live.getHeight() >= dp(big, 48)
+                    && navButtons(big).stream().allMatch(UiStructureAcceptance::complete);
+            }), "REQ-055.8 Start action and tab labels remain readable");
+            shot.shoot(big, "acceptance-overview-largefont.png");
             click(inst, big, "Diagnose");
             checkHeader(inst, big, "large text");
             require(onMain(inst, () -> ((LinearLayout) UiNav.tagged(big, "context-adapter").getParent()).getOrientation() == LinearLayout.VERTICAL), "REQ-055.8 large text stacks the context bar instead of cutting it");
             shot.shoot(big, "acceptance-largefont.png");
-            click(inst, big, "Live");
+            click(inst, big, "Start");
+            inst.runOnMainSync(() -> big.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
+            try {
+                until(() -> MainActivity.resumed != null && MainActivity.resumed != big, "landscape at large text");
+                Activity wide = front();
+                require(onMain(inst, () -> title(wide).equals("Start")), "REQ-055.1 Start survives landscape rotation");
+                until(() -> onMain(inst, () -> {
+                    Button action = button(wide, "Live-Messwerte");
+                    if (action == null || !complete(action)) return false;
+                    action.requestRectangleOnScreen(new android.graphics.Rect(0, 0, action.getWidth(), action.getHeight()), true);
+                    android.graphics.Rect visible = new android.graphics.Rect();
+                    return action.getGlobalVisibleRect(visible) && visible.height() >= dp(wide, 48);
+                }), "REQ-055.8 Start action can be scrolled into view in landscape with large text");
+                shot.shoot(wide, "acceptance-overview-landscape.png");
+                click(inst, wide, "Live-Messwerte");
+                require(onMain(inst, () -> title(wide).equals("Live")), "REQ-055.9 scrolled action opens Live");
+                click(inst, wide, "Aufnahmen");
+                checkHeader(inst, wide, "landscape");
+            } finally {
+                Activity wide = MainActivity.resumed;
+                if (wide != null) inst.runOnMainSync(() -> wide.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
+            }
         } finally {
             Activity before = MainActivity.resumed;
             shell(inst, "settings put system font_scale " + (scale.isEmpty() || scale.equals("null") ? "1.0" : scale));
             until(() -> MainActivity.resumed != null && MainActivity.resumed != before, "text size restored");
-        }
-        Activity portrait = front();
-        inst.runOnMainSync(() -> portrait.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
-        try {
-            until(() -> MainActivity.resumed != null && MainActivity.resumed != portrait, "landscape");
-            Activity wide = front();
-            click(inst, wide, "Aufnahmen");
-            checkHeader(inst, wide, "landscape");
-            require(onMain(inst, () -> title(wide).equals("Aufnahmen")), "landscape keeps the work area");
-        } finally {
-            Activity wide = MainActivity.resumed;
-            if (wide != null) inst.runOnMainSync(() -> wide.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
-            SystemClock.sleep(1500);
         }
     }
 
@@ -165,8 +271,13 @@ final class UiStructureAcceptance {
     /** Replay: Live shows the replay source and decoded values, no raw traffic, and opening sent nothing. */
     static void replay(Instrumentation inst, ObdService service, long wireBefore) throws Exception {
         Activity a = toFront(inst);
-        click(inst, a, "Live");
+        String filename = service.snapshot().optString("replayFile");
+        click(inst, a, "Start");
+        until(() -> onMain(inst, () -> modeText(a).startsWith("REPLAY · ") && button(a, "Fahrzeug prüfen") == null),
+            "REQ-055.9 Start labels replay without treating it as live");
+        click(inst, a, "Live-Messwerte");
         until(() -> onMain(inst, () -> modeText(a).startsWith("REPLAY · ") && tiles(a.getWindow().getDecorView()) > 0), "REQ-055.2/REQ-055.3 Live shows the replay with its source and tiles");
+        require(filename.equals(service.snapshot().optString("replayFile")), "REQ-055.9 the loaded replay survives visiting Start");
         require(service.wireEventCount() == wireBefore, "REQ-055.6 opening a recording sends no adapter traffic");
         require(onMain(inst, () -> !hasText(a, "Debug") && !hasText(a, "TX ") && !hasText(a, "RX ") && !hasMonospace(a.getWindow().getDecorView()) && button(a, "Auswahl aufzeichnen") == null), "REQ-055.7 replay shows no raw traffic and no recording start");
     }
