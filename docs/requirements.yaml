@@ -1110,7 +1110,7 @@ requirements:
       - id: REQ-041.5
         text: "A tool that would change a restricted diagnostic session is refused before it sends vehicle traffic; existing safety cleanup after an error remains permitted."
       - id: REQ-041.6
-        text: "One diagnosis starts at most 100 live signal reads and one DTC scan; after 30 minutes from its start or after cancellation it starts no further live work and returns a typed budget or cancellation outcome (amended #416; previously 20 reads and 60 seconds). Reads of a signal recording (REQ-061) are bounded by its duration instead and do not count toward the 100. An exchange already in progress may finish under its existing transport timeout."
+        text: "One diagnosis starts at most 100 live signal reads and one DTC scan; after 30 minutes from its start, or from the last delivered follow-up message (REQ-062.4), or after cancellation it starts no further live work and returns a typed budget or cancellation outcome (amended #416; previously 20 reads and 60 seconds). Reads of a signal recording (REQ-061) are bounded by its duration instead and do not count toward the 100. An exchange already in progress may finish under its existing transport timeout."
       - id: REQ-041.7
         text: "When the vehicle is disconnected or the session owner is busy, or a requested signal or job is unavailable or unsupported, the tool returns the corresponding typed outcome without starting that work."
       - id: REQ-041.8
@@ -1562,7 +1562,7 @@ requirements:
       - id: REQ-050.2
         text: "Normal flow: The start tap is the consent to send the diagnosis facts to ChatGPT; the audit records this disclosure once before the first request and records every request exactly as sent (amended #410: no per-request preview). Only semantic excerpts and reviewed necessary instructions/tool data are sent, never a full recording, raw frames, VIN, ECU or adapter identifiers, or credential data in the diagnostic JSON."
       - id: REQ-050.3
-        text: "Normal flow: A user-started diagnosis reports progress, attempts at most 50 model requests and processes at most 100 tool proposals including refusals; one response may propose several calls. Set a monotonic 30-minute diagnosis deadline from the first model attempt (amended #416, owner decision 2026-12-04; previously four requests, twelve proposals and 60 seconds). At the deadline the runtime stops the diagnosis, cancels any in-flight model request and starts no more work; an already-started live exchange is governed by REQ-051.7."
+        text: "Normal flow: A user-started diagnosis reports progress, attempts at most 50 model requests and processes at most 100 tool proposals including refusals; one response may propose several calls. Set a monotonic 30-minute diagnosis deadline from the first model attempt; a delivered follow-up message restarts these three limits (REQ-062.4, amended #419) (amended #416, owner decision 2026-12-04; previously four requests, twelve proposals and 60 seconds). At the deadline the runtime stops the diagnosis, cancels any in-flight model request and starts no more work; an already-started live exchange is governed by REQ-051.7."
       - id: REQ-050.4
         text: "Normal flow: Use the accepted ChatGPT-plan account and one model client behind the same audited interface as the scripted client. REQ-045 records actual sends, streams and outcomes; inspection resolves evidence without re-running a model or tool."
       - id: REQ-050.5
@@ -1582,11 +1582,11 @@ requirements:
       - id: REQ-050.12
         text: "Failure condition the next serialized diagnostic request exceeds 128 KiB UTF-8 JSON → safe stop: End the diagnosis with the size-limit outcome before dispatch. Do not send a truncated or recomposed payload (amended #410: no interactive reduction)."
       - id: REQ-050.13
-        text: "Normal flow: The approved saved-recording cloud request contains the fixed question, reviewed static instructions and tool declarations, necessary model and protocol metadata, and only a closed projection of selected recording facts. The projection admits reviewed semantic signal names, decoded numeric values and their units, known diagnostic trouble codes, typed availability and freshness, and session-local evidence numbers. The app resolves those numbers to recording events locally. Given a local result with responder IDs, paths, absolute timestamps, raw data or arbitrary text in errors or notes, none of those fields appears in the previewed or dispatched diagnostic JSON."
+        text: "Normal flow: The approved saved-recording cloud request contains the fixed question, reviewed static instructions and tool declarations, necessary model and protocol metadata, the user's follow-up messages and earlier validated final answers (REQ-062, amended #419), and only a closed projection of selected recording facts. The projection admits reviewed semantic signal names, decoded numeric values and their units, known diagnostic trouble codes, typed availability and freshness, and session-local evidence numbers. The app resolves those numbers to recording events locally. Given a local result with responder IDs, paths, absolute timestamps, raw data or arbitrary text in errors or notes, none of those fields appears in the previewed or dispatched diagnostic JSON."
       - id: REQ-050.14
-        text: "Failure condition the model returns text, an unknown tool, or invalid tool arguments that contain material outside the approved request contract → safe stop for that content: Never echo it into a later request. A follow-up may include only necessary provider correlation metadata, validated closed tool calls and typed permitted results or refusal codes. An offline test injects identifier markers into model text and invalid arguments and verifies that none of the markers appears in any subsequent cloud request. Preserve the actual received content in the local audit as required by REQ-045."
+        text: "Failure condition the model returns text, an unknown tool, or invalid tool arguments that contain material outside the approved request contract → safe stop for that content: Never echo it into a later request; the only model text a later request carries is a validated final answer under REQ-062.5 (amended #419). A follow-up may include only necessary provider correlation metadata, validated closed tool calls and typed permitted results or refusal codes. An offline test injects identifier markers into model text and invalid arguments and verifies that none of the markers appears in any subsequent cloud request. Preserve the actual received content in the local audit as required by REQ-045."
       - id: REQ-050.15
-        text: "Normal flow: Every follow-up request is the conversation so far: the fixed task, each earlier validated tool call (closed tool name, validated arguments, a provider call id of at most 64 letters, digits, '_' or '-', otherwise an app-assigned id) followed by its result in the closed fact projection, and then the current facts with their freshness. Model text, reasoning items and refused or invalid calls never enter it (REQ-050.14). In the offline fixture the second request carries the first recording_inspect call and its result and no marker from the model's text (#416)."
+        text: "Normal flow: Every follow-up request is the conversation so far: the fixed task, each earlier validated tool call (closed tool name, validated arguments, a provider call id of at most 64 letters, digits, '_' or '-', otherwise an app-assigned id) followed by its result in the closed fact projection, and then the current facts with their freshness. Follow-up messages and validated final answers enter it under REQ-062; all other model text, reasoning items and refused or invalid calls never do (REQ-050.14, amended #419). In the offline fixture the second request carries the first recording_inspect call and its result and no marker from the model's text (#416)."
 
   - id: REQ-051
     title: Run a bounded one-tap assistant diagnosis in an existing live vehicle session
@@ -1800,7 +1800,7 @@ requirements:
       Display and lifecycle only; what is sent, allowed and audited stays as in REQ-045, REQ-050 and REQ-051.
     acceptance:
       - id: REQ-059.1
-        text: "Normal flow: One tap on the diagnosis button opens a full-screen agent window and starts the diagnosis; the window shows the activity of REQ-058 (one line per request and tool call, expandable details, streamed text, budgets) without any text input."
+        text: "Normal flow: One tap on the diagnosis button opens a full-screen agent window and starts the diagnosis; the window shows the activity of REQ-058 (one line per request and tool call, expandable details, streamed text, budgets); no text input is needed to start (amended #419: REQ-062 adds an optional follow-up line)."
       - id: REQ-059.2
         text: "Normal flow: Leaving the window (Schließen, back, home, another app, screen off) does not stop the diagnosis. Reopening it, from the start button or the Diagnose tab, shows every earlier step and continues with live updates."
       - id: REQ-059.3
@@ -1856,3 +1856,36 @@ requirements:
         text: "Failure condition the user cancels, the session disconnects or changes, or the capture fails while recording → safe stop: The recording ends within one second plus a running exchange, the additional signals are no longer read, no summary is sent to the model and the diagnosis ends with the existing outcome."
       - id: REQ-061.8
         text: "Failure condition another job holds the adapter while recording → back on track: The recording neither stops nor extends; the summary covers what was read, and it is built once the job has ended."
+
+  - id: REQ-062
+    title: Ask follow-up questions in the agent window
+    type: functional
+    priority: should
+    status: accepted
+    source: "Owner decisions 2026-12-04 and 2026-12-27 (#419): optional prompt line, also while the run goes on, fresh limits per follow-up, earlier answers are sent back"
+    depends_on: [REQ-041, REQ-045, REQ-050, REQ-051, REQ-059, REQ-061]
+    description: >
+      After the one-tap start the user can type or dictate further messages in a prompt line of the agent window,
+      during a run or after it ended. They continue the same conversation. Tools stay read-only and every request
+      is audited; sending a message is the consent to send it to ChatGPT.
+    acceptance:
+      - id: REQ-062.1
+        text: "Normal flow: The agent window of a recording and of a live diagnosis has one optional input line with a send action at the bottom, limited to 500 characters; dictation is the keyboard's own, the app requests no microphone permission. A sent message appears as its own line in the activity list and in the copied text, and is sent to ChatGPT as typed."
+      - id: REQ-062.2
+        text: "Normal flow: A message sent while a run goes on is shown as waiting and goes with the next model request, after the results of all tool calls already started, including a signal recording until it ends. Several waiting messages keep their order. If the reply in flight is a final answer, that answer is shown and the waiting messages are sent in a further request of the same run."
+      - id: REQ-062.3
+        text: "Normal flow: A message sent after a run ended continues the same conversation in a new run with its own audit session, also when the window was left and reopened. A follow-up may be answered from earlier results without a new tool call. The conversation lasts until the next one-tap start or the end of the app process."
+      - id: REQ-062.4
+        text: "Normal flow: When a follow-up message is delivered, the 30-minute deadline, the 50 model requests, the 100 tool proposals and the live budget of REQ-041.6 (100 signal reads, one DTC scan) start anew, and the window shows the new values. A message that is only waiting changes no limit."
+      - id: REQ-062.5
+        text: "Normal flow: A follow-up request carries, in their original order, the fixed task, the validated tool calls with their closed results (REQ-050.15), each earlier answer as shown to the user (findings, uncertainty, missing evidence, evidence numbers) and each delivered message, then the current facts with their freshness; evidence numbers of earlier answers keep naming the same facts. No other model text, reasoning item or refused call is included."
+      - id: REQ-062.6
+        text: "Failure condition the message is empty or only whitespace → safe stop: Nothing is sent, no run starts and no limit changes."
+      - id: REQ-062.7
+        text: "Failure condition a run is cancelled or ends without a complete answer while messages wait, or a follow-up run cannot deliver its message (no eligible account, network or usage limit before a reply, audit not writable, secret material in the text) → try again: The specific outcome is shown, no automatic retry happens, the undelivered text returns to the input line and the conversation with its earlier answers is kept."
+      - id: REQ-062.8
+        text: "Failure condition the live session of the conversation was disconnected or replaced, or the selected recording is no longer available → safe stop: Nothing is sent to ChatGPT and the app neither connects nor switches to another session or recording; the text stays in the input line and the window says to start a new diagnosis."
+      - id: REQ-062.9
+        text: "Failure condition the next request with the conversation would exceed 128 KiB → safe stop: It is not sent and not shortened; the size-limit outcome says that the conversation is full and a new diagnosis is needed."
+      - id: REQ-062.10
+        text: "Failure condition a message asks for a mutation such as clearing fault codes, or raw protocol → safe stop for that action: The tools stay the closed read-only set of REQ-041; the message changes no capability and no vehicle request outside that set is sent."
