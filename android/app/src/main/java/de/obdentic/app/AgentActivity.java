@@ -10,18 +10,19 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputFilter;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.HashMap;
 import java.util.Locale;
-import org.json.JSONArray;
-import org.json.JSONObject;
 
 /**
  * #418: the ChatGPT diagnosis in its own full-screen window, styled like a terminal: one line per request and tool call,
@@ -38,9 +39,12 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
     private AgentRun run;
     private ScrollView scroll;
     private LinearLayout lines;
-    private TextView header, outcome;
+    private TextView header, outcome, notice;
+    private EditText input;
     private Button cancel;
-    private boolean outcomeShown;
+    /** The run of the conversation that Abbrechen, the end text and the clock belong to, and whether its end is shown. */
+    private int controlsRun;
+    private boolean endShown;
 
     private static final class Row {
         final TextView title, detail;
@@ -66,6 +70,11 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
         lines.setPadding(dp(12), dp(4), dp(12), dp(12));
         scroll.addView(lines);
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        notice = text(WARN, 12);
+        notice.setPadding(dp(12), dp(4), dp(12), 0);
+        notice.setVisibility(View.GONE);
+        root.addView(notice);
+        root.addView(prompt());
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.END);
         bar.setPadding(dp(8), dp(4), dp(8), dp(8));
@@ -88,13 +97,18 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
         resumed = this;
         run.attach(this);
         for (RecordingDiagnosis.Step step : run.steps()) step(step);
+        takeDraft();
         if (!run.running()) finished();
         tick();
     }
 
     @Override protected void onPause() {
         if (resumed == this) resumed = null;
-        if (run != null) run.detach(this);
+        if (run != null) {
+            run.detach(this);
+            run.keepDraft(input.getText().toString());
+            input.setText("");
+        }
         ticker.removeCallbacksAndMessages(null);
         super.onPause();
     }
@@ -123,34 +137,82 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
             row = created;
         }
         row.step = step;
+        reopen();
         render(row);
         updateHeader();
         follow();
     }
 
     @Override public void finished() {
+        takeDraft();
+        if (run.running()) return;
+        reopen();
         ticker.removeCallbacksAndMessages(null);
         for (Row row : rows.values()) render(row);
         updateHeader();
         cancel.setEnabled(false);
-        if (outcomeShown) return;
-        outcomeShown = true;
-        StringBuilder end = new StringBuilder("\n").append(AgentRun.message(run.outcome(), run.live()));
-        if (!run.finding().isEmpty()) end.append("\n\nKI-Einschätzung · keine Messung\n").append(run.finding());
-        JSONArray evidence = run.evidence();
-        if (evidence.length() > 0) end.append(run.live() ? "\n\nBelege in lokalen Aufnahmen" : "\n\nBelege in dieser Aufnahme");
-        for (int i = 0; i < evidence.length(); i++) {
-            JSONObject item = evidence.optJSONObject(i);
-            if (item == null) continue;
-            JSONObject capture = item.optJSONObject("capture");
-            String location = !run.live() ? "Ereigniszeile " + item.optInt("event_line")
-                : capture == null ? "" : capture.optString("recording_ref") + " · Byte " + capture.optLong("offset");
-            end.append("\n").append(label(item)).append(" · ").append(location);
-        }
-        outcome.setText(end);
+        if (endShown) return;
+        endShown = true;
+        String report = run.report();
+        outcome.setText("\n" + AgentRun.message(run.outcome(), run.live()) + (report.isEmpty() ? "" : "\n\n" + report));
         outcome.setTextColor("completed".equals(run.outcome()) ? OK : WARN);
         outcome.setTextIsSelectable(true);
         follow();
+    }
+
+    /** REQ-062.3: a further run gets its own Abbrechen and clock, also when the end of the earlier one was never shown. */
+    private void reopen() {
+        if (controlsRun == run.number()) return;
+        controlsRun = run.number();
+        endShown = false;
+        outcome.setText("");
+        cancel.setEnabled(true);
+        ticker.removeCallbacksAndMessages(null);
+        tick();
+    }
+
+    /** REQ-062.1: one optional input line with a send action; dictation is the keyboard's own. */
+    private View prompt() {
+        input = new EditText(this);
+        input.setHint("Nachfrage an ChatGPT (optional)");
+        input.setTypeface(Typeface.MONOSPACE);
+        input.setTextSize(14);
+        input.setTextColor(TEXT);
+        input.setHintTextColor(MUTED);
+        input.setSingleLine();
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(AgentRun.MESSAGE_LIMIT)});
+        input.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_SEND) return false;
+            send();
+            return true;
+        });
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), 0, dp(8), 0);
+        row.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        row.addView(button("Senden", v -> send()));
+        return row;
+    }
+
+    private void send() {
+        String refused = run.send(input.getText().toString());
+        notice.setVisibility(refused == null || refused.isEmpty() ? View.GONE : View.VISIBLE);
+        notice.setText(refused);
+        if (refused != null) return;
+        input.setText("");
+        reopen();
+    }
+
+    /** Returned and kept text goes back to the input line in front of what was typed since, never cut to the limit. */
+    private void takeDraft() {
+        String back = run.takeDraft();
+        if (back.isEmpty()) return;
+        InputFilter[] limit = input.getFilters();
+        input.setFilters(new InputFilter[0]);
+        input.setText(input.length() == 0 ? back : back + " " + input.getText());
+        input.setSelection(input.length());
+        input.setFilters(limit);
     }
 
     private void render(Row row) {
@@ -188,13 +250,11 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
     }
     /** Elapsed time, the run's own remaining time once its deadline runs, and the used budgets (REQ-058.4). */
     private void updateHeader() {
-        RecordingDiagnosis.Step last = null;
-        for (Row row : rows.values()) if (last == null || row.step.id > last.id) last = row.step;
         long now = SystemClock.elapsedRealtime(), elapsed = run.elapsedSeconds(), deadline = run.deadlineAt();
         String left = deadline == 0 ? "Zeitlimit ab der ersten Anfrage" : "noch " + format(Math.max(0, deadline - now) / 1000);
         header.setText(String.format(Locale.GERMANY, "Laufzeit %s · %s · Anfragen %d/%d · Werkzeuge %d/%d%s",
-            format(elapsed), left, last == null ? 0 : last.requests, RecordingDiagnosis.REQUESTS,
-            last == null ? 0 : last.tools, RecordingDiagnosis.PROPOSALS, run.running() ? "" : " · beendet"));
+            format(elapsed), left, run.requests(), RecordingDiagnosis.REQUESTS,
+            run.tools(), RecordingDiagnosis.PROPOSALS, run.running() ? "" : " · beendet"));
     }
 
     private void copy() {
@@ -231,12 +291,4 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private static String seconds(long millis) { return String.format(Locale.GERMANY, "%.1f s", millis / 1000.0); }
     private static String format(long seconds) { return seconds >= 60 ? (seconds / 60) + ":" + String.format(Locale.ROOT, "%02d", seconds % 60) + " min" : seconds + " s"; }
-
-    private static String label(JSONObject item) {
-        String summary = item.optString("semantic", item.optString("code", item.optString("kind")));
-        if (!item.isNull("value")) summary += " · " + item.optString("value") + " " + item.optString("unit");
-        String freshness = item.optString("freshness");
-        if (!freshness.isEmpty()) summary += " · " + ("stale".equals(freshness) ? "veraltet" : freshness);
-        return "#" + item.optInt("number") + " " + summary;
-    }
 }

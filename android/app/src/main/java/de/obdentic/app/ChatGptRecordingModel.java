@@ -14,9 +14,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -33,6 +35,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
     private volatile FutureTask<ChatGptAccount.Token> tokenTask;
 
     public ChatGptRecordingModel(ChatGptAccount account) { this.account = account; }
+    @Override public RecordingModelClient next() { return new ChatGptRecordingModel(account); }
     @Override public String model() { return MODEL; }
     @Override public boolean eligible() {
         ChatGptAccount.Snapshot snapshot = account.snapshot();
@@ -55,7 +58,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
     }
     private static AgentAuditSession.ModelFailure failure(String outcome) { return new AgentAuditSession.ModelFailure(outcome); }
 
-    @Override public void stream(String exactJson, long deadlineMs, Runnable beforeSend, Runnable dispatched, Consumer<JSONObject> event) {
+    @Override public void stream(String exactJson, long deadlineMs, Runnable beforeSend, LongSupplier dispatched, Consumer<JSONObject> event) {
         check(deadlineMs);
         if (!eligible()) throw failure("account_unavailable");
         // This may refresh the account token; never acquire it during eligibility or preview.
@@ -64,6 +67,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
         if (token.value == null) throw failure(token.failure == ChatGptAccount.Failure.UNREACHABLE ? "network_error" : "account_unavailable");
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
         HttpsURLConnection active = null;
+        long limit = deadlineMs; // the response's own deadline once dispatched
         try {
             active = (HttpsURLConnection) new URL(ENDPOINT).openConnection();
             active.setInstanceFollowRedirects(false);
@@ -81,7 +85,7 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
             final HttpsURLConnection request = active;
             connection = active;
             check(deadlineMs);
-            timer.schedule(request::disconnect, remaining, TimeUnit.MILLISECONDS);
+            ScheduledFuture<?> cut = timer.schedule(request::disconnect, remaining, TimeUnit.MILLISECONDS);
             beforeSend.run();
             OutputStream output = active.getOutputStream();
             try (OutputStream out = output) {
@@ -89,25 +93,30 @@ public final class ChatGptRecordingModel implements RecordingModelClient {
                 beforeSend.run();
                 out.write(body);
                 out.flush();
-                dispatched.run();
+                limit = dispatched.getAsLong();
             }
-            check(deadlineMs);
+            final long until = limit;
+            if (until != deadlineMs) {
+                cut.cancel(false);
+                timer.schedule(request::disconnect, Math.max(1, until - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
+            }
+            check(until);
             int status = active.getResponseCode();
-            check(deadlineMs);
+            check(until);
             if (status != HttpURLConnection.HTTP_OK) {
                 AgentAuditSession.ModelFailure error = httpFailure(status, active.getErrorStream(), event);
-                check(deadlineMs);
+                check(until);
                 throw error;
             }
             try (InputStream in = active.getInputStream()) {
-                parse(in, deadlineMs, event, () -> check(deadlineMs));
+                parse(in, until, event, () -> check(until));
             }
-            check(deadlineMs);
+            check(until);
         } catch (SocketTimeoutException e) {
-            check(deadlineMs);
+            check(limit);
             throw failure("timeout");
         } catch (IOException e) {
-            check(deadlineMs);
+            check(limit);
             throw failure("network_error");
         } catch (JSONException e) {
             throw failure("provider_error");

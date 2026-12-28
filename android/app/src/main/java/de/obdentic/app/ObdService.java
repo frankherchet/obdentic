@@ -500,7 +500,22 @@ public final class ObdService extends Service {
         private volatile long deadline = Long.MAX_VALUE;
         private boolean begun;
 
-        LiveDiagnosisSource(int token, Link link) { this.token=token; this.link=link; this.epoch=diagnosisEpoch; }
+        LiveDiagnosisSource(int token, Link link) { this(token,link,diagnosisEpoch); }
+        private LiveDiagnosisSource(int token, Link link, long epoch) { this.token=token; this.link=link; this.epoch=epoch; }
+        /** REQ-062.8: a further run of the conversation stays bound to this session; after a reconnect its gate refuses it. */
+        public RecordingDiagnosis.LiveSource followUp() { return new LiveDiagnosisSource(token,link,epoch); }
+
+        /** REQ-062.4: the new time limit of a follow-up request, effective at once. */
+        public void extend(long deadlineMs) { deadline=deadlineMs; }
+
+        /** REQ-062.4: the live budget starts anew; no vehicle traffic. */
+        public void renew() throws Exception {
+            await(worker.submit(() -> {
+                if(token!=generation || !execute("assistant.begin","").optBoolean("ok")) throw new AgentAuditSession.ModelFailure("session_changed");
+                if(stopped) NativeCore.cancel(handle);
+                return null;
+            }));
+        }
 
         public String gate() {
             if(SystemClock.elapsedRealtime()>=deadline) return "timeout";
@@ -533,6 +548,10 @@ public final class ObdService extends Service {
                     });
                 } catch(RuntimeException e) { diagnosisQueued=false; throw e; }
             }
+            return await(future);
+        }
+
+        private <T> T await(Future<T> future) throws Exception {
             for(;;) {
                 try { return future.get(); }
                 catch(InterruptedException e) { stop(); }
@@ -689,20 +708,23 @@ public final class ObdService extends Service {
             if(active!=0) NativeCore.cancel(active);
         }
 
+        /** Only the owner has anything to end: a second close must not cancel a later diagnosis on the same core. */
         public void close() {
-            stop();
-            if(worker.isShutdown()) return;
-            synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
-            worker.execute(() -> {
-                synchronized(diagnosisLock) { if(diagnosisOwner!=this) return; }
-                synchronized(recordLock) {
-                    if(diagnosisCapture!=null) {
-                        try { diagnosisCapture.close(); } catch(IOException ignored) { }
-                        diagnosisCapture=null; diagnosisCaptureRef=null;
+            // The session is free at once, so a follow-up can start right away (REQ-062.3). The capture closes on the worker,
+            // queued under the lock and therefore before any work of the next diagnosis.
+            synchronized(diagnosisLock) {
+                if(diagnosisOwner!=this) return;
+                stop();
+                if(!worker.isShutdown()) worker.execute(() -> {
+                    synchronized(recordLock) {
+                        if(diagnosisCapture!=null) {
+                            try { diagnosisCapture.close(); } catch(IOException ignored) { }
+                            diagnosisCapture=null; diagnosisCaptureRef=null;
+                        }
                     }
-                }
-                synchronized(diagnosisLock) { if(diagnosisOwner==this) diagnosisOwner=null; }
-            });
+                });
+                diagnosisOwner=null;
+            }
         }
     }
 
