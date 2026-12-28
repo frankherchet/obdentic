@@ -420,10 +420,12 @@ public final class RecordingDiagnosis {
                             check();
                             if (live != null && !liveRequestStillCurrent(approvedRequest, approvedHasFacts))
                                 throw failure("evidence_changed");
-                        }, !renews ? sent : () -> {
-                            startAnew(requestStep, requestTitle, pretty(request)); // before anything that can block
+                        }, () -> {
+                            if (renews) startAnew(requestStep, requestTitle, pretty(request)); // before anything that can block
+                            long response = deadline;
                             sent.run();
-                            renewBudget();
+                            if (renews) renewBudget();
+                            return response;
                         }, event -> {
                             try {
                                 String type = event.optString("type");

@@ -35,15 +35,17 @@ final class FollowUpAcceptance {
         volatile Script script;
         volatile boolean eligible = true;
         final List<Long> deadlines = java.util.Collections.synchronizedList(new ArrayList<>());
+        /** The deadline each response got at dispatch. */
+        final List<Long> responses = java.util.Collections.synchronizedList(new ArrayList<>());
         Model(Script script) { this.script = script; }
         @Override public String model() { return "synthetic-follow-up"; }
         @Override public boolean eligible() { return eligible; }
         @Override public void cancel() {}
-        @Override public void stream(String json, long deadline, Runnable beforeSend, Runnable dispatched, Consumer<JSONObject> events) {
+        @Override public void stream(String json, long deadline, Runnable beforeSend, java.util.function.LongSupplier dispatched, Consumer<JSONObject> events) {
             beforeSend.run();
             requests.add(json);
             deadlines.add(deadline);
-            dispatched.run();
+            responses.add(dispatched.getAsLong());
             try { script.send(new JSONObject(json), requests.size(), events); }
             catch (RuntimeException e) { throw e; }
             catch (Exception e) { throw new AssertionError(e); }
@@ -205,6 +207,7 @@ final class FollowUpAcceptance {
         lateMessage();
         lateUndeliverable();
         lateCancel();
+        sendAfterLateCancel();
         cancelledThenStart();
         dispatchedLimits();
         cancelWhileAnswering();
@@ -269,6 +272,53 @@ final class FollowUpAcceptance {
         await(() -> !fresh.running(), "new diagnosis");
         require(fresh != run && AgentRun.current() == fresh && !model.requests.get(2).contains("ENDE 2"),
             "REQ-062.3 a one-tap start after the end begins a new conversation");
+    }
+
+    // REQ-062.7, REQ-059.4: a message sent after Abbrechen, while the end is still written, starts a run that can be cancelled.
+    private void sendAfterLateCancel() throws Exception {
+        CountDownLatch answer = new CountDownLatch(1), further = new CountDownLatch(1);
+        Model model = new Model((request, attempt, events) -> {
+            if (attempt == 1) complete(events, call("vehicle_info", "{}"));
+            else if (attempt == 2) { hold(answer); complete(events, answer("FERTIG")); }
+            else { hold(further); complete(events, answer("ZU SPAET")); }
+        });
+        AtomicReference<Throwable> failed = new AtomicReference<>();
+        Hooked source = new Hooked(service.liveDiagnosisSource());
+        source.onClose = () -> {
+            Thread user = new Thread(() -> {
+                try {
+                    press("Abbrechen");
+                    type("Doch noch");
+                } catch (Throwable e) { failed.set(e); }
+            });
+            user.start();
+            join(user, 10_000);
+        };
+        AgentRun run = AgentRun.startLive(context, source, model);
+        try {
+            await(() -> model.requests.size() == 2, "answer in flight");
+            open();
+            answer.countDown();
+            await(() -> model.requests.size() == 3, "the further run is in flight");
+            require(failed.get() == null, "Abbrechen and send during the end: " + failed.get());
+            inst.waitForIdleSync();
+            press("Abbrechen");
+            await(() -> !run.running(), "REQ-059.4 Abbrechen is enabled for the further run");
+            require("cancelled".equals(run.outcome()), "further run cancelled: " + run.outcome());
+        } finally { further.countDown(); }
+        await(() -> typed().equals("Doch noch"), "REQ-062.7 the text returns");
+        onMain(() -> input().setText(""));
+        close();
+        await(() -> service.liveDiagnosisSource().gate() == null, "session released");
+        SystemClock.sleep(500);
+    }
+
+    private void press(String label) throws Exception {
+        onMain(() -> {
+            View button = find(root(), label);
+            require(button.isEnabled(), label + " is enabled");
+            button.performClick();
+        });
     }
 
     private interface Action { void run(AgentRun run, AtomicReference<String> result) throws Exception; }
@@ -355,6 +405,8 @@ final class FollowUpAcceptance {
         await(() -> !run.running(), "failed follow-up request");
         require("network_error".equals(run.outcome()) && model.requests.size() == 3 && model.deadlines.get(2) > model.deadlines.get(1) + 500,
             "REQ-062.4 the dispatched request runs under the new limits: " + run.outcome() + " " + model.deadlines);
+        require(model.responses.get(2) >= model.deadlines.get(2) && Math.abs(model.responses.get(2) - run.deadlineAt()) < 500,
+            "REQ-062.4 the response stream runs under the deadline set at dispatch: " + model.responses + " " + run.deadlineAt());
         require(titles(run, "Du: Geht raus DISPATCH-MARKE · nicht gesendet") == 1, "REQ-062.7 without a reply the text returns");
     }
 

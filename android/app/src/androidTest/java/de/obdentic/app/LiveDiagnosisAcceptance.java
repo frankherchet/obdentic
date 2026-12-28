@@ -29,10 +29,10 @@ final class LiveDiagnosisAcceptance {
         @Override public String model() { return "synthetic-live-diagnosis"; }
         @Override public boolean eligible() { return true; }
         @Override public void cancel() {}
-        @Override public void stream(String json, long deadline, Runnable beforeSend, Runnable dispatched, Consumer<JSONObject> events) {
+        @Override public void stream(String json, long deadline, Runnable beforeSend, java.util.function.LongSupplier dispatched, Consumer<JSONObject> events) {
             beforeSend.run();
             requests.add(json);
-            dispatched.run();
+            dispatched.getAsLong();
             try { script.send(new JSONObject(json), requests.size(), events); }
             catch (RuntimeException e) { throw e; }
             catch (Exception e) { throw new AssertionError(e); }

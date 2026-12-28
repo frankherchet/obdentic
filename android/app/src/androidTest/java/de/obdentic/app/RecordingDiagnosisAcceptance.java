@@ -25,10 +25,10 @@ final class RecordingDiagnosisAcceptance {
         @Override public String model() { return "synthetic-recording-diagnosis"; }
         @Override public boolean eligible() { return eligible; }
         @Override public void cancel() { cancelled.countDown(); }
-        @Override public void stream(String json, long deadline, Runnable beforeSend, Runnable dispatch, Consumer<JSONObject> events) {
+        @Override public void stream(String json, long deadline, Runnable beforeSend, java.util.function.LongSupplier dispatch, Consumer<JSONObject> events) {
             beforeSend.run();
             requests.add(json);
-            dispatch.run(); sent.countDown();
+            dispatch.getAsLong(); sent.countDown();
             try { script.send(json, requests.size(), events); }
             catch (RuntimeException e) { throw e; }
             catch (Exception e) { throw new AgentAuditSession.ModelFailure("script_failed"); }

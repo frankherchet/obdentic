@@ -42,8 +42,9 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
     private TextView header, outcome, notice;
     private EditText input;
     private Button cancel;
-    /** The run of the conversation whose end is shown, or 0. */
-    private int shownRun;
+    /** The run of the conversation that Abbrechen, the end text and the clock belong to, and whether its end is shown. */
+    private int controlsRun;
+    private boolean endShown;
 
     private static final class Row {
         final TextView title, detail;
@@ -145,12 +146,13 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
     @Override public void finished() {
         takeDraft();
         if (run.running()) return;
+        reopen();
         ticker.removeCallbacksAndMessages(null);
         for (Row row : rows.values()) render(row);
         updateHeader();
         cancel.setEnabled(false);
-        if (shownRun == run.number()) return;
-        shownRun = run.number();
+        if (endShown) return;
+        endShown = true;
         String report = run.report();
         outcome.setText("\n" + AgentRun.message(run.outcome(), run.live()) + (report.isEmpty() ? "" : "\n\n" + report));
         outcome.setTextColor("completed".equals(run.outcome()) ? OK : WARN);
@@ -158,10 +160,11 @@ public final class AgentActivity extends Activity implements AgentRun.Listener {
         follow();
     }
 
-    /** REQ-062.3: once a follow-up run started, the end of the earlier one gives way to it. */
+    /** REQ-062.3: a further run gets its own Abbrechen and clock, also when the end of the earlier one was never shown. */
     private void reopen() {
-        if (shownRun == 0 || shownRun == run.number()) return;
-        shownRun = 0;
+        if (controlsRun == run.number()) return;
+        controlsRun = run.number();
+        endShown = false;
         outcome.setText("");
         cancel.setEnabled(true);
         ticker.removeCallbacksAndMessages(null);
